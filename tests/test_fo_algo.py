@@ -1,0 +1,267 @@
+"""Behaviour of the automated F&O trader (rules, paper broker, engine cycle). Uses fakes only - no network, no real orders.
+
+Run from the app folder:  .venv\\Scripts\\python.exe -m unittest tests.test_fo_algo -v
+"""
+import unittest
+from datetime import date, datetime
+from types import SimpleNamespace as NS
+from unittest.mock import patch
+
+import pandas as pd
+
+import fo_contracts
+import options_chain as oc
+from config import AppConfig
+from fo_algo import AlgoConfig, DayStats, entry_block, entry_lots, exit_reason, new_position
+from fo_broker import FILLED, REJECTED, PaperBroker
+from fo_engine import AutoTrader
+from options_chain import _finish
+from risk_management import TradePlan
+
+NOW = datetime(2026, 12, 14, 10, 30)          # a Monday inside the session
+SPOT = 25900.0
+
+
+def chain(sym_prefix="NIFTY26DEC"):
+    rows = []
+    for k in range(25500, 26550, 50):
+        atm = k == 25900
+        row = {"strike": float(k)}
+        for p, d in (("ce", 0.55 if atm else 0.3), ("pe", -0.55 if atm else -0.3)):
+            row.update({f"{p}_ltp": 120.0, f"{p}_oi": 500_000, f"{p}_vol": 50_000, f"{p}_iv": 14.0, f"{p}_delta": d,
+                        f"{p}_oi_chg": 0, f"{p}_bid": 119.9, f"{p}_ask": 120.1, f"{p}_sym": f"{sym_prefix}{k}{p.upper()}"})
+        rows.append(row)
+    df = pd.DataFrame(rows).set_index("strike")
+    return _finish(df, SPOT, NOW.date(), AppConfig(), 50.0, "Groww", False, [], [])
+
+
+def signal(action="CE", score=80.0, bars_ago=0, status="LIVE", price=SPOT):
+    plan = TradePlan("CE", 25900.0, 25860.0, 25960.0, 26000.0, 40.0) if action == "CE" else TradePlan("PE", 25900.0, 25940.0, 25840.0, 25800.0, 40.0)
+    dec = NS(action=action, score=score, plan=plan, signal_time=pd.Timestamp("2026-12-14 10:25"), bars_ago=bars_ago)
+    return NS(price=price, decision=dec, md=NS(status=status))
+
+
+class Prices:
+    """Mutable option prices shared by the fake data broker."""
+    def __init__(self):
+        self.p: dict[str, float] = {}
+
+    def ltp(self, symbols):
+        return {s: self.p.get(s, 120.0) for s in symbols}
+
+
+def make_trader(algo=None, a=None):
+    prices, state = Prices(), {"a": a or signal()}
+    tr = AutoTrader(lambda: NOW, lambda cfg, now: True, sleep_fn=lambda s: None, state_file=None, event_file=None)
+    tr.configure(algo or AlgoConfig(underlyings=("NIFTY 50",)), {"NIFTY 50": AppConfig()}, lambda label: state["a"],
+                 lambda label, avoid: chain(), prices)
+    return tr, prices, state
+
+
+class RuleTests(unittest.TestCase):
+    cfg = AlgoConfig()
+
+    def pos(self, kind="CE"):
+        return new_position("p1", "X", "NIFTY 50", kind, 65, 65, 100.0, self.cfg, index_stop=25860.0 if kind == "CE" else 25940.0)
+
+    def test_stop_loss_target_and_levels(self):
+        p = self.pos()
+        self.assertEqual((p.sl, p.target), (75.0, 150.0))
+        self.assertEqual(exit_reason(p, 74.9, 25900, "", NOW, self.cfg), "Stop-loss hit")
+        self.assertEqual(exit_reason(self.pos(), 150.0, 25900, "", NOW, self.cfg), "Target reached")
+        self.assertEqual(exit_reason(self.pos(), 100.0, 25900, "", NOW, self.cfg), "")
+
+    def test_trailing_stop_ratchets_up_and_never_down(self):
+        p = self.pos()
+        self.assertEqual(exit_reason(p, 140.0, 25900, "", NOW, self.cfg), "")          # peak 140 -> stop 119
+        self.assertTrue(p.trail_on)
+        self.assertEqual(p.sl, 119.0)
+        self.assertEqual(exit_reason(p, 125.0, 25900, "", NOW, self.cfg), "")           # pullback inside the trail
+        self.assertEqual(p.sl, 119.0)
+        self.assertEqual(exit_reason(p, 118.0, 25900, "", NOW, self.cfg), "Trailing stop-loss hit")
+
+    def test_index_stop_signal_flip_and_square_off(self):
+        self.assertIn("Index hit", exit_reason(self.pos("CE"), 100.0, 25850.0, "", NOW, self.cfg))
+        self.assertIn("Index hit", exit_reason(self.pos("PE"), 100.0, 25950.0, "", NOW, self.cfg))
+        self.assertIn("flipped", exit_reason(self.pos("CE"), 100.0, 25900.0, "PE", NOW, self.cfg))
+        self.assertEqual(exit_reason(self.pos("CE"), 100.0, 25900.0, "", datetime(2026, 12, 14, 15, 16), self.cfg), "Square-off time")
+
+    def block(self, day=None, **kw):
+        args = dict(open_count=0, now=NOW, underlying="NIFTY 50", action="CE", score=80.0, bars_ago=0, signal_time="t1",
+                    index_price=25900.0, signal_entry=25900.0, atr=40.0)
+        args.update(kw)
+        return entry_block(self.cfg, day or DayStats(), **args)
+
+    def test_entry_gates(self):
+        self.assertEqual(self.block(), "")
+        self.assertIn("below the minimum", self.block(score=60))
+        self.assertIn("too old", self.block(bars_ago=3))
+        self.assertIn("too late", self.block(now=datetime(2026, 12, 14, 14, 50)).lower())
+        self.assertIn("already acted", self.block(DayStats(traded_signals={"NIFTY 50": "t1"})))
+        self.assertIn("maximum", self.block(open_count=1))
+        self.assertIn("Max trades", self.block(DayStats(trades=4)))
+        self.assertIn("Daily loss", self.block(DayStats(realized=-3000)))
+        self.assertIn("halted", self.block(DayStats(halted=True, halt_reason="x")).lower())
+        self.assertIn("too far", self.block(index_price=25900 + 0.6 * 40))
+        self.assertIn("Cooling", self.block(DayStats(last_loss_at=datetime(2026, 12, 14, 10, 25).isoformat())))
+
+    def test_sizing_is_capped_by_max_lots_and_funds(self):
+        risk = AppConfig().risk
+        self.assertEqual(entry_lots(AlgoConfig(lots=5, max_lots=2), 100.0, 65, 1_000_000, risk)[0], 2)
+        lots, why = entry_lots(AlgoConfig(lots=2, max_lots=2), 100.0, 65, 5_000, risk)
+        self.assertEqual(lots, 0)
+        self.assertIn("Not enough funds", why)
+
+
+class PaperBrokerTests(unittest.TestCase):
+    def test_buy_sell_cycle_and_no_short_selling(self):
+        prices = Prices()
+        b = PaperBroker(prices.ltp, 100_000, slippage=0.0)
+        self.assertEqual(b.order(b.place("X", "SELL", 65, "MARKET")).status, REJECTED)        # nothing to sell
+        o = b.order(b.place("X", "BUY", 65, "MARKET"))
+        self.assertEqual((o.status, o.filled, o.avg_price), (FILLED, 65, 120.0))
+        self.assertEqual(b.positions()[0].qty, 65)
+        prices.p["X"] = 130.0
+        s = b.order(b.place("X", "SELL", 65, "LIMIT", 129.0))
+        self.assertEqual(s.status, FILLED)
+        self.assertEqual(b.positions(), [])
+        self.assertGreater(b.realized, 0)                                                      # 10 pts x 65, minus charges
+
+    def test_limit_below_market_waits_then_can_be_cancelled(self):
+        b = PaperBroker(Prices().ltp, 100_000, slippage=0.0)
+        oid = b.place("X", "BUY", 65, "LIMIT", 100.0)
+        self.assertEqual(b.order(oid).status, "OPEN")
+        b.cancel(oid)
+        self.assertEqual(b.order(oid).status, "CANCELLED")
+
+
+class ForbiddenFallbackTests(unittest.TestCase):
+    """Groww keys without option-data permission answer HTTP 403; the page must still work."""
+    cfg = AppConfig()
+
+    def test_expiries_fall_back_to_the_instruments_list(self):
+        client = NS(get_expiries=lambda **kw: (_ for _ in ()).throw(Exception("Access forbidden for this request.")))
+        with patch.object(fo_contracts, "expiries", return_value=[date(2026, 12, 15)]) as m:
+            self.assertEqual(oc.list_expiries(client, self.cfg, date(2026, 12, 14)), [date(2026, 12, 15)])
+        self.assertEqual(m.call_args.args[0], "NIFTY")
+
+    def test_other_expiry_errors_are_not_hidden(self):
+        client = NS(get_expiries=lambda **kw: (_ for _ in ()).throw(Exception("Connection reset")))
+        with self.assertRaises(Exception):
+            oc.list_expiries(client, self.cfg, date(2026, 12, 14))
+
+    def test_chain_falls_back_to_nse_prices_with_groww_symbols(self):
+        client = NS(get_option_chain=lambda **kw: (_ for _ in ()).throw(Exception("Access forbidden for this request.")))
+        nse = chain()
+        nse.df = nse.df.drop(columns=["ce_sym", "pe_sym"])
+        symbols = {(float(k), kind): f"S{int(k)}{kind}" for k in nse.df.index for kind in ("CE", "PE")}
+        with patch.object(oc, "_fetch_nse", return_value=nse), patch.object(fo_contracts, "symbols", return_value=symbols):
+            snap = oc.fetch_chain(client, self.cfg, NOW.date())
+        self.assertEqual(snap.df.at[25900.0, "ce_sym"], "S25900CE")
+        self.assertTrue(any("403" in n for n in snap.notes))
+
+
+class PresetAndSummaryTests(unittest.TestCase):
+    def test_each_preset_is_recognised_and_custom_edits_are_not(self):
+        import fo_view
+        from dataclasses import replace
+        for name, vals in fo_view.PRESETS.items():
+            self.assertEqual(fo_view._current_preset(replace(AlgoConfig(), **vals)), name)
+        self.assertEqual(fo_view._current_preset(replace(AlgoConfig(), sl_pct=33.0)), "Custom")
+
+    def test_summary_states_the_real_numbers_and_warns_when_nothing_will_trade(self):
+        import fo_view
+        from dataclasses import replace
+        text = fo_view._summary(replace(AlgoConfig(), sl_pct=20.0, target_pct=0.0, max_daily_loss=2500.0))
+        self.assertIn("-20%", text)
+        self.assertIn("no fixed target", text)
+        self.assertIn("₹2,500", text)
+        self.assertIn("No index selected", fo_view._summary(replace(AlgoConfig(), underlyings=())))
+        self.assertIn("Auto exit is off", fo_view._summary(replace(AlgoConfig(), auto_exit=False)))
+
+
+class EngineTests(unittest.TestCase):
+    def setUp(self):
+        p = patch.object(fo_contracts, "freeze_qty", return_value=None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_order_size_is_capped_at_the_exchange_freeze_quantity(self):
+        with patch.object(fo_contracts, "freeze_qty", return_value=65):
+            tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",), lots=2, max_lots=2))
+            tr.tick()
+        self.assertEqual(next(iter(tr.positions.values())).qty, 65)
+
+    def test_entry_needs_a_live_price_for_the_chosen_contract(self):
+        tr, prices, _ = make_trader()
+        prices.ltp = lambda symbols: {}
+        tr.tick()
+        self.assertEqual(tr.positions, {})
+        self.assertIn("No live price", tr.checks["NIFTY 50"])
+
+    def test_enters_on_fresh_signal_once_and_sets_sl_target(self):
+        tr, prices, _ = make_trader()
+        tr.tick()
+        pos = [p for p in tr.positions.values() if p.status == "OPEN"]
+        self.assertEqual(len(pos), 1)
+        p = pos[0]
+        self.assertEqual((p.symbol, p.qty, p.kind), ("NIFTY26DEC25900CE", 65, "CE"))
+        self.assertAlmostEqual(p.entry, 120.5, places=1)                                       # 120 + 0.5 paper slippage
+        self.assertAlmostEqual(p.sl, p.entry * 0.75, places=1)
+        tr.tick()                                                                              # same signal: no second trade
+        self.assertEqual(len(tr.positions), 1)
+        self.assertEqual(tr.day.trades, 1)
+
+    def test_stop_loss_exit_records_loss_and_blocks_reentry(self):
+        tr, prices, _ = make_trader()
+        tr.tick()
+        sym = next(iter(tr.positions.values())).symbol
+        prices.p[sym] = 80.0                                                                   # below the 25% stop
+        tr.tick()
+        p = next(iter(tr.positions.values()))
+        self.assertEqual(p.status, "CLOSED")
+        self.assertEqual(p.exit_reason, "Stop-loss hit")
+        self.assertLess(tr.day.realized, 0)
+        self.assertEqual(tr.paper.positions(), [])
+
+    def test_daily_loss_limit_halts_and_squares_off(self):
+        tr, prices, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",), max_daily_loss=100.0, auto_exit=False))
+        tr.tick()
+        sym = next(iter(tr.positions.values())).symbol
+        prices.p[sym] = 100.0                                                                  # open loss ~ 20 pts x 65 > 100
+        tr.tick()
+        self.assertTrue(tr.day.halted)
+        self.assertEqual([p.status for p in tr.positions.values()], ["CLOSED"])
+
+    def test_live_needs_arming_and_paper_can_trade_on_delayed_data(self):
+        tr, _, _ = make_trader(a=signal(status="DELAYED"))
+        tr.mode = "LIVE"
+        with self.assertRaises(RuntimeError):
+            tr.broker
+        self.assertFalse(tr.arm_live("wrong phrase"))
+        tr.mode = "PAPER"
+        tr.tick()
+        self.assertEqual(tr.day.trades, 1)
+
+    def test_weak_or_missing_signal_does_nothing(self):
+        for a in (signal(score=50.0), signal(action="NO TRADE")):
+            tr, _, _ = make_trader(a=a)
+            tr.tick()
+            self.assertEqual(tr.positions, {})
+
+    def test_manual_sell_is_reduce_only(self):
+        tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",), auto_entry=False))
+        msg = tr.manual_order("NIFTY 50", "NIFTY26DEC25900CE", "SELL", 1, 65, "MARKET", None, ref_ltp=120.0)
+        self.assertIn("no short selling", msg)
+        self.assertIn("Bought", tr.manual_order("NIFTY 50", "NIFTY26DEC25900CE", "BUY", 1, 65, "MARKET", None, ref_ltp=120.0))
+        self.assertIn("Sold 65", tr.manual_order("NIFTY 50", "NIFTY26DEC25900CE", "SELL", 5, 65, "MARKET", None, ref_ltp=120.0))
+        self.assertEqual(tr.paper.positions(), [])
+
+    def test_manual_buy_respects_hard_lot_ceiling_and_funds(self):
+        tr, _, _ = make_trader()
+        self.assertIn("Lots must be", tr.manual_order("NIFTY 50", "S", "BUY", 99, 65, "MARKET", None, ref_ltp=1.0))
+        self.assertIn("Not enough funds", tr.manual_order("NIFTY 50", "S", "BUY", 20, 65, "MARKET", None, ref_ltp=500.0))
+
+
+if __name__ == "__main__":
+    unittest.main()

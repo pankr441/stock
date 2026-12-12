@@ -1,0 +1,22 @@
+[theme]
+# Streamlit offers Light / Dark / "Use system setting" in the app menu (top right) when both palettes are defined.
+# The app's own colours (ui_kit.py) and the charts follow whichever one is active.
+primaryColor = "#3b82f6"
+font = "sans-serif"
+
+[theme.dark]
+primaryColor = "#3b82f6"
+backgroundColor = "#0b0e14"
+secondaryBackgroundColor = "#10141c"
+textColor = "#e8ebf1"
+borderColor = "#1e2533"
+
+[theme.light]
+primaryColor = "#2563eb"
+backgroundColor = "#f5f7fa"
+secondaryBackgroundColor = "#ffffff"
+textColor = "#111827"
+borderColor = "#e3e8ef"
+
+[client]
+toolbarMode = "auto"
