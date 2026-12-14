@@ -15,7 +15,7 @@ LIVE_PHRASE = "ENABLE LIVE TRADING"
 
 @dataclass(frozen=True)
 class AlgoConfig:
-    underlyings: tuple = ("NIFTY 50", "BANK NIFTY")
+    underlyings: tuple = ("NIFTY 50",)
     interval: str = "5m"
     auto_entry: bool = True            # open positions on signals
     auto_exit: bool = True             # close positions on SL / target / trailing / signal flip / time
@@ -28,6 +28,7 @@ class AlgoConfig:
     min_score: float = 70.0
     max_signal_age_bars: int = 1       # a signal older than this many completed candles is ignored
     max_chase_atr: float = 0.5         # skip if the index already ran this many ATR past the signal price
+    require_chain_confirm: bool = False  # NIFTY only: also need Option Chain Intelligence to give the same direction
     avoid_expiry_day: bool = True      # use the next expiry when the nearest one is today
     no_entry_after: tuple = (14, 45)
     square_off: tuple = (15, 15)

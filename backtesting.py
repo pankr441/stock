@@ -198,11 +198,16 @@ def run_backtest(d: pd.DataFrame, cfg: AppConfig, interval_min: int, start: date
 
 
 def backtest_frame(raw: pd.DataFrame, cfg: AppConfig, interval_min: int, start: date, end: date,
-                   now=None) -> tuple[BacktestResult, pd.DataFrame]:
-    """Convenience: prepare -> signals -> backtest. Also returns the analysed frame for charting."""
+                   now=None, option_bias: dict | None = None) -> tuple[BacktestResult, pd.DataFrame]:
+    """Convenience: prepare -> signals -> backtest. Also returns the analysed frame for charting.
+    `option_bias` ({'YYYY-MM-DD HH:MM': (bull, bear)}) adds the option-chain factor on the candles that have it."""
+    from analysis import _with_option_bias
     from data_provider import completed_only, now_local
     raw = completed_only(raw, interval_min, now or now_local(cfg.data))
-    d = generate_signals(prepare(raw, cfg), cfg, interval_min)
+    prepared = prepare(raw, cfg)
+    if option_bias:
+        prepared = _with_option_bias(prepared, option_bias)
+    d = generate_signals(prepared, cfg, interval_min)
     return run_backtest(d, cfg, interval_min, start, end), d
 
 

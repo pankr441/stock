@@ -150,15 +150,10 @@ class ForbiddenFallbackTests(unittest.TestCase):
         with self.assertRaises(Exception):
             oc.list_expiries(client, self.cfg, date(2026, 12, 14))
 
-    def test_chain_falls_back_to_nse_prices_with_groww_symbols(self):
+    def test_chain_forbidden_is_reported_not_replaced_by_nse(self):
         client = NS(get_option_chain=lambda **kw: (_ for _ in ()).throw(Exception("Access forbidden for this request.")))
-        nse = chain()
-        nse.df = nse.df.drop(columns=["ce_sym", "pe_sym"])
-        symbols = {(float(k), kind): f"S{int(k)}{kind}" for k in nse.df.index for kind in ("CE", "PE")}
-        with patch.object(oc, "_fetch_nse", return_value=nse), patch.object(fo_contracts, "symbols", return_value=symbols):
-            snap = oc.fetch_chain(client, self.cfg, NOW.date())
-        self.assertEqual(snap.df.at[25900.0, "ce_sym"], "S25900CE")
-        self.assertTrue(any("403" in n for n in snap.notes))
+        with self.assertRaises(Exception):
+            oc.fetch_chain(client, self.cfg, NOW.date())
 
 
 class PresetAndSummaryTests(unittest.TestCase):

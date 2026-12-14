@@ -25,6 +25,120 @@ html[data-theme="light"]{--bg:#f5f7fa;--panel:#ffffff;--panel2:#f0f3f8;--line:#e
 --up:#16a34a;--dn:#dc2626;--flat:#6b7280;--warn:#b45309;--acc:#2563eb;--acc2:#1d4ed8;
 --up-bg:#ecfdf3;--dn-bg:#fef2f2;--logo-bg:#e8efff;--logo-line:#c7d6fb;--hover:rgba(15,23,42,.05);--grid:#eaeef4}
 .stApp,.stApp p,.stApp label,.stApp input,.stApp button,.stApp textarea{font-family:var(--font)}
+/* Colour styles (sidebar "Colour style"): theme_sync.js sets <html data-skin>. Light / dark still comes from the Streamlit theme. */
+/* Colour styles (sidebar "Colour style"): theme_sync.js sets <html data-skin>. A style applies only in its own light/dark mode. */
+html[data-skin="midnight"][data-theme="dark"]{--dim:#8a8a8a;--flat:#8a8a8a;--bg:#000000;--panel:#0a0a0a;--panel2:#141414;--line:#262626;--line2:#3a3a3a;--grid:#141414;--txt:#f5f5f5;--txt2:#d4d4d4;--mut:#9a9a9a;--acc:None;--acc2:None;--logo-bg:#141414;--up-bg:#04140a;--dn-bg:#170707}
+html[data-skin="dracula"][data-theme="dark"]{--dim:#9aa3c7;--flat:#9aa3c7;--bg:#282a36;--panel:#21222c;--panel2:#343746;--line:#44475a;--line2:#6272a4;--grid:#343746;--txt:#f8f8f2;--txt2:#e0e0e6;--mut:#b4b9d6;--acc:#bd93f9;--acc2:#d6b8ff;--logo-bg:#343746;--up-bg:#0f3a2a;--dn-bg:#4a1f2f}
+html[data-skin="nord"][data-theme="dark"]{--dim:#a9b6cb;--flat:#a9b6cb;--bg:#2e3440;--panel:#3b4252;--panel2:#434c5e;--line:#4c566a;--line2:#616e88;--grid:#434c5e;--txt:#eceff4;--txt2:#d8dee9;--mut:#a9b4c8;--acc:#88c0d0;--acc2:#8fbcbb;--logo-bg:#434c5e;--up-bg:#1f3d36;--dn-bg:#442a33}
+html[data-skin="tokyo"][data-theme="dark"]{--dim:#8088b4;--flat:#8088b4;--bg:#1a1b26;--panel:#16161e;--panel2:#24283b;--line:#2f334d;--line2:#414868;--grid:#24283b;--txt:#c0caf5;--txt2:#a9b1d6;--mut:#8c93be;--acc:#7aa2f7;--acc2:#9ece6a;--logo-bg:#24283b;--up-bg:#16301f;--dn-bg:#3d1d2b}
+html[data-skin="catppuccin"][data-theme="dark"]{--dim:#9399b2;--flat:#9399b2;--bg:#1e1e2e;--panel:#181825;--panel2:#313244;--line:#45475a;--line2:#585b70;--grid:#313244;--txt:#cdd6f4;--txt2:#bac2de;--mut:#a6adc8;--acc:#cba6f7;--acc2:#f5c2e7;--logo-bg:#313244;--up-bg:#1c3a2b;--dn-bg:#45212f}
+html[data-skin="github"][data-theme="dark"]{--dim:#8b949e;--flat:#8b949e;--bg:#0d1117;--panel:#161b22;--panel2:#1c2128;--line:#30363d;--line2:#484f58;--grid:#1c2128;--txt:#e6edf3;--txt2:#c9d1d9;--mut:#9198a1;--acc:#58a6ff;--acc2:#79c0ff;--logo-bg:#1c2128;--up-bg:#0f2d1c;--dn-bg:#3d1519}
+html[data-skin="solardark"][data-theme="dark"]{--dim:#93a1a1;--flat:#93a1a1;--bg:#002b36;--panel:#073642;--panel2:#0b4150;--line:#1d5a68;--line2:#2f7683;--grid:#0b4150;--txt:#eee8d5;--txt2:#d3cdb9;--mut:#93a1a1;--acc:#35b8ae;--acc2:#b58900;--logo-bg:#0b4150;--up-bg:#0a3d2e;--dn-bg:#47202a}
+html[data-skin="ocean"][data-theme="dark"]{--dim:#7fa3cf;--flat:#7fa3cf;--bg:#071c36;--panel:#0b2a4d;--panel2:#103559;--line:#1d4a7a;--line2:#2c63a0;--grid:#103559;--txt:#eaf4ff;--txt2:#c7def5;--mut:#8fb4dc;--acc:#38bdf8;--acc2:#7dd3fc;--logo-bg:#103559;--up-bg:#07332e;--dn-bg:#33142a}
+html[data-skin="forest"][data-theme="dark"]{--dim:#82b596;--flat:#82b596;--bg:#0a2014;--panel:#0f3220;--panel2:#154029;--line:#21533a;--line2:#32764f;--grid:#154029;--txt:#eafbf0;--txt2:#c6ead2;--mut:#93c4a6;--acc:#34d399;--acc2:#6ee7b7;--logo-bg:#154029;--up-bg:#0b3a22;--dn-bg:#3a1a1a}
+html[data-skin="aurora"][data-theme="dark"]{--dim:#9b92d6;--flat:#9b92d6;--bg:#140a33;--bgimg:linear-gradient(135deg,#1b0f4d 0%,#0e2a5c 50%,#0b4a4f 100%);--panel:#1a1250;--panel2:#231a66;--line:#3a2f85;--line2:#5144a8;--grid:#231a66;--txt:#f1edff;--txt2:#d6cffa;--mut:#a9a0e0;--acc:#a78bfa;--acc2:#c4b5fd;--logo-bg:#231a66;--up-bg:#0b3a3a;--dn-bg:#3a1445}
+html[data-skin="sunset"][data-theme="dark"]{--dim:#d29c8c;--flat:#d29c8c;--bg:#2a0a1f;--bgimg:linear-gradient(135deg,#3b0f33 0%,#5a1a2e 50%,#6b2f1a 100%);--panel:#3a1230;--panel2:#4a1a3a;--line:#6a2a4e;--line2:#8a3f66;--grid:#4a1a3a;--txt:#fff1ea;--txt2:#f6d5c8;--mut:#e0a99a;--acc:#fb923c;--acc2:#fdba74;--logo-bg:#4a1a3a;--up-bg:#12361f;--dn-bg:#4a1426}
+html[data-skin="githublight"][data-theme="light"]{--dim:#59636e;--flat:#6e7781;--bg:#ffffff;--panel:#f6f8fa;--panel2:#eaeef2;--line:#d0d7de;--line2:#afb8c1;--grid:#eaeef2;--txt:#1f2328;--txt2:#32383f;--mut:#59636e;--acc:#0969da;--acc2:#0550ae;--logo-bg:#eaeef2;--up-bg:#e6f6ea;--dn-bg:#ffebe9;--logo-line:#afb8c1}
+html[data-skin="solarlight"][data-theme="light"]{--dim:#586e75;--bg:#fdf6e3;--panel:#eee8d5;--panel2:#e6dfc8;--line:#d9d2bb;--line2:#c3bca4;--grid:#e6dfc8;--txt:#073642;--txt2:#2c4a52;--mut:#4a6068;--acc:#1a6fae;--acc2:#2aa198;--logo-bg:#e6dfc8;--up-bg:#e3f1d4;--dn-bg:#fde2d6;--logo-line:#c3bca4}
+html[data-skin="latte"][data-theme="light"]{--dim:#5f6278;--flat:#7c7f93;--bg:#eff1f5;--panel:#e6e9ef;--panel2:#dce0e8;--line:#ccd0da;--line2:#bcc0cc;--grid:#dce0e8;--txt:#4c4f69;--txt2:#5c5f77;--mut:#565971;--acc:#8839ef;--acc2:#7287fd;--logo-bg:#dce0e8;--up-bg:#dff3e4;--dn-bg:#fbe3e8;--logo-line:#bcc0cc}
+html[data-skin="paper"][data-theme="light"]{--dim:#7a7059;--flat:#948a74;--bg:#f6f1e7;--panel:#fffaf0;--panel2:#f0e9da;--line:#e4dac4;--line2:#d3c6a8;--grid:#f0e9da;--txt:#2b2113;--txt2:#4a3d28;--mut:#6b6250;--acc:#b45309;--acc2:#92400e;--logo-bg:#f0e9da;--up-bg:#e6f4df;--dn-bg:#fbe5df;--logo-line:#d3c6a8}
+html[data-skin="sky"][data-theme="light"]{--dim:#56658d;--flat:#6b7ba3;--bg:#e8f1ff;--bgimg:linear-gradient(135deg,#e0ecff 0%,#f3e8ff 55%,#ffe9f0 100%);--panel:#ffffff;--panel2:#eef3ff;--line:#d5e0f5;--line2:#b8c9ec;--grid:#eef3ff;--txt:#14213d;--txt2:#2f3e63;--mut:#5b6a8f;--acc:#6d5bd0;--acc2:#5646b8;--logo-bg:#eef3ff;--up-bg:#e0f5ea;--dn-bg:#fde4ea;--logo-line:#b8c9ec}
+html[data-skin="midnight"][data-theme="dark"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="dracula"][data-theme="dark"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="nord"][data-theme="dark"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="tokyo"][data-theme="dark"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="catppuccin"][data-theme="dark"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="github"][data-theme="dark"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="solardark"][data-theme="dark"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="ocean"][data-theme="dark"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="forest"][data-theme="dark"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="aurora"][data-theme="dark"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="sunset"][data-theme="dark"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="githublight"][data-theme="light"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="solarlight"][data-theme="light"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="latte"][data-theme="light"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="paper"][data-theme="light"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]),
+html[data-skin="sky"][data-theme="light"] :is(.stApp,[data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"],[data-testid="stBottom"]){background:var(--bg)!important}
+html[data-skin="midnight"][data-theme="dark"] .stApp,
+html[data-skin="dracula"][data-theme="dark"] .stApp,
+html[data-skin="nord"][data-theme="dark"] .stApp,
+html[data-skin="tokyo"][data-theme="dark"] .stApp,
+html[data-skin="catppuccin"][data-theme="dark"] .stApp,
+html[data-skin="github"][data-theme="dark"] .stApp,
+html[data-skin="solardark"][data-theme="dark"] .stApp,
+html[data-skin="ocean"][data-theme="dark"] .stApp,
+html[data-skin="forest"][data-theme="dark"] .stApp,
+html[data-skin="aurora"][data-theme="dark"] .stApp,
+html[data-skin="sunset"][data-theme="dark"] .stApp,
+html[data-skin="githublight"][data-theme="light"] .stApp,
+html[data-skin="solarlight"][data-theme="light"] .stApp,
+html[data-skin="latte"][data-theme="light"] .stApp,
+html[data-skin="paper"][data-theme="light"] .stApp,
+html[data-skin="sky"][data-theme="light"] .stApp{background-color:var(--bg)!important;background-image:var(--bgimg,none)!important;background-attachment:fixed!important}
+html[data-skin="midnight"][data-theme="dark"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="dracula"][data-theme="dark"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="nord"][data-theme="dark"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="tokyo"][data-theme="dark"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="catppuccin"][data-theme="dark"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="github"][data-theme="dark"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="solardark"][data-theme="dark"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="ocean"][data-theme="dark"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="forest"][data-theme="dark"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="aurora"][data-theme="dark"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="sunset"][data-theme="dark"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="githublight"][data-theme="light"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="solarlight"][data-theme="light"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="latte"][data-theme="light"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="paper"][data-theme="light"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]),
+html[data-skin="sky"][data-theme="light"] :is([data-testid="stAppViewContainer"],[data-testid="stMain"],[data-testid="stHeader"]){background:transparent!important}
+html[data-skin="midnight"][data-theme="dark"] [data-testid="stSidebar"],
+html[data-skin="dracula"][data-theme="dark"] [data-testid="stSidebar"],
+html[data-skin="nord"][data-theme="dark"] [data-testid="stSidebar"],
+html[data-skin="tokyo"][data-theme="dark"] [data-testid="stSidebar"],
+html[data-skin="catppuccin"][data-theme="dark"] [data-testid="stSidebar"],
+html[data-skin="github"][data-theme="dark"] [data-testid="stSidebar"],
+html[data-skin="solardark"][data-theme="dark"] [data-testid="stSidebar"],
+html[data-skin="ocean"][data-theme="dark"] [data-testid="stSidebar"],
+html[data-skin="forest"][data-theme="dark"] [data-testid="stSidebar"],
+html[data-skin="aurora"][data-theme="dark"] [data-testid="stSidebar"],
+html[data-skin="sunset"][data-theme="dark"] [data-testid="stSidebar"],
+html[data-skin="githublight"][data-theme="light"] [data-testid="stSidebar"],
+html[data-skin="solarlight"][data-theme="light"] [data-testid="stSidebar"],
+html[data-skin="latte"][data-theme="light"] [data-testid="stSidebar"],
+html[data-skin="paper"][data-theme="light"] [data-testid="stSidebar"],
+html[data-skin="sky"][data-theme="light"] [data-testid="stSidebar"]{background:var(--panel)!important}
+html[data-skin="midnight"][data-theme="dark"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="dracula"][data-theme="dark"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="nord"][data-theme="dark"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="tokyo"][data-theme="dark"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="catppuccin"][data-theme="dark"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="github"][data-theme="dark"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="solardark"][data-theme="dark"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="ocean"][data-theme="dark"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="forest"][data-theme="dark"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="aurora"][data-theme="dark"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="sunset"][data-theme="dark"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="githublight"][data-theme="light"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="solarlight"][data-theme="light"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="latte"][data-theme="light"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="paper"][data-theme="light"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p),
+html[data-skin="sky"][data-theme="light"] :is(.stApp p,.stApp li,.stApp label,.stApp h1,.stApp h2,.stApp h3,.stApp h4,.stApp [data-testid="stMarkdownContainer"],.stApp [data-testid="stMetricValue"],.stApp [data-testid="stWidgetLabel"] p){color:var(--txt)}
+html[data-skin="midnight"][data-theme="dark"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="dracula"][data-theme="dark"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="nord"][data-theme="dark"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="tokyo"][data-theme="dark"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="catppuccin"][data-theme="dark"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="github"][data-theme="dark"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="solardark"][data-theme="dark"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="ocean"][data-theme="dark"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="forest"][data-theme="dark"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="aurora"][data-theme="dark"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="sunset"][data-theme="dark"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="githublight"][data-theme="light"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="solarlight"][data-theme="light"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="latte"][data-theme="light"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="paper"][data-theme="light"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p),
+html[data-skin="sky"][data-theme="light"] :is(.stApp [data-testid="stCaptionContainer"],.stApp [data-testid="stMetricLabel"] p){color:var(--mut)}
 /* Streamlit draws icons with a ligature font; never let the text font override it */
 [data-testid="stIconMaterial"],.material-icons,.material-symbols-rounded,[class*="material-symbols"]{font-family:"Material Symbols Rounded","Material Symbols Outlined"!important;font-feature-settings:"liga"!important}
 .st-key-theme_sync{display:none}
@@ -116,7 +230,7 @@ div[data-baseweb="select"]>div,.stTextInput input,.stNumberInput input,.stDateIn
 .sc::before{content:"";position:absolute;left:0;top:0;bottom:0;width:5px;background:var(--tone,var(--flat))}
 .sc-up{--tone:var(--up);background:var(--up-bg);border-color:rgba(34,197,94,.35)}
 .sc-down{--tone:var(--dn);background:var(--dn-bg);border-color:rgba(239,68,68,.35)}
-.sc-wait{--tone:var(--flat)}.sc-closed{--tone:#4b5365}
+.sc-wait{--tone:var(--flat)}.sc-closed{--tone:var(--dim)}
 .sc .row1{display:flex;justify-content:space-between;gap:18px;align-items:flex-start;flex-wrap:wrap}
 .sc .eb{font-size:.66rem;letter-spacing:.12em;text-transform:uppercase;color:var(--mut);font-weight:700}
 .sc .ti{font-size:2.15rem;font-weight:800;letter-spacing:-.02em;line-height:1.15;color:var(--tone);margin-top:4px}
@@ -201,23 +315,46 @@ _theme_component = None
 
 def theme_sync(paths: list[str] | None = None) -> None:
     """Invisible component that copies the active Streamlit theme (light / dark) onto <html data-theme=...> so our CSS and charts follow it.
-    It also flips Streamlit's own theme each time the sidebar toggle (theme_toggle) is pressed, and remembers the choice for every page."""
+    It also flips Streamlit's own theme each time the sidebar toggle (theme_toggle) is pressed, and remembers the choice for every page.
+    The chosen colour style is copied onto <html data-skin=...>."""
     global _theme_component
     if _theme_component is None:
         code = (Path(__file__).parent / "assets" / "theme_sync.js").read_text(encoding="utf-8")
         _theme_component = st.components.v2.component("theme_sync", js=code)
     with st.container(key="theme_sync"):
-        _theme_component(key="theme_sync_cmp", data={"n": st.session_state.get("theme_n", 0), "paths": paths or []})
+        _theme_component(key="theme_sync_cmp", data={"n": st.session_state.get("theme_n", 0), "paths": paths or [],
+                                                     "skin": SKINS.get(st.session_state.get("ui_skin", ""), "default")})
 
 
 def _bump_theme() -> None:
     st.session_state["theme_n"] = st.session_state.get("theme_n", 0) + 1
 
 
+SKINS = {"Default": "default",
+         "Midnight (pure black) ? dark": "midnight",
+         "Dracula ? dark": "dracula",
+         "Nord ? dark": "nord",
+         "Tokyo Night ? dark": "tokyo",
+         "Catppuccin Mocha ? dark": "catppuccin",
+         "GitHub Dark ? dark": "github",
+         "Solarized Dark ? dark": "solardark",
+         "Ocean (blue) ? dark": "ocean",
+         "Forest (green) ? dark": "forest",
+         "Aurora (gradient) ? dark": "aurora",
+         "Sunset (gradient) ? dark": "sunset",
+         "GitHub Light ? light": "githublight",
+         "Solarized Light ? light": "solarlight",
+         "Catppuccin Latte ? light": "latte",
+         "Paper (warm) ? light": "paper",
+         "Sky (gradient) ? light": "sky"}
+
+
 def theme_toggle() -> None:
-    """Sidebar button that switches the whole app between light and dark."""
+    """Sidebar button that switches the whole app between light and dark, plus a colour style picker."""
     st.button("◐  Light / dark mode", key="theme_btn", on_click=_bump_theme, width="stretch",
               help="Switch between the light and dark look. Everything follows: cards, tables and charts.")
+    st.selectbox("Colour style", list(SKINS), key="ui_skin",
+                 help="Dark styles: Midnight, Dracula, Nord, Tokyo Night, Catppuccin Mocha, GitHub Dark, Solarized Dark, Ocean, Forest, Aurora, Sunset. Light styles: GitHub Light, Solarized Light, Catppuccin Latte, Paper, Sky. A style only shows in its own mode, so use the Light / dark button to match.")
 
 
 # Wheel / pinch over a chart zooms the CHART (not the page); double-click resets; drag pans.

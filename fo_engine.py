@@ -44,6 +44,7 @@ class AutoTrader:
         self.last_error, self.error_streak = "", 0
         self.app_cfgs: dict = {}
         self.analysis_fn = self.chain_fn = None
+        self.chain_gate = None                 # (label, "CE"/"PE") -> (allowed, reason)
         self.data_broker: GrowwBroker | None = None
         self.paper: PaperBroker | None = None
         self._paper_snap: dict | None = None
@@ -309,6 +310,12 @@ class AutoTrader:
             if block:
                 self.checks[label] = block
                 continue
+            if self.cfg.require_chain_confirm:
+                ok, why = self.chain_gate(label, plan.direction) if self.chain_gate else (False, "Option Chain Intelligence is not available")
+                if not ok:
+                    self.checks[label] = why
+                    self.log("info", f"Skipped {label} {plan.direction}: {why}")
+                    continue
             try:
                 snap = self.chain_fn(label, self.cfg.avoid_expiry_day)
                 rec, msg = recommend_strike(snap, plan.direction, plan, a.price, app_cfg)
@@ -482,8 +489,9 @@ class AutoTrader:
 
 
 # ----------------------------------------------------------------------------- production data feeds
-def make_analysis_fn(client, app_cfgs: dict, algo_cfg: AlgoConfig, ttl: float = 10.0):
+def make_analysis_fn(client, app_cfgs: dict, algo_cfg: AlgoConfig, ttl: float = 10.0, bias_fn=None):
     from analysis import BARS_FETCHED, build_analysis
+    from config import INTERVAL_MINUTES
     from data_provider import fetch_recent
 
     cache: dict = {}
@@ -493,7 +501,8 @@ def make_analysis_fn(client, app_cfgs: dict, algo_cfg: AlgoConfig, ttl: float = 
         if hit and time.monotonic() - hit[0] < ttl:
             return hit[1]
         cfg = app_cfgs[label]
-        a = build_analysis(fetch_recent(algo_cfg.pref, client, algo_cfg.interval, BARS_FETCHED, cfg.data), cfg)
+        bias = bias_fn(INTERVAL_MINUTES[algo_cfg.interval]) if bias_fn and label == "NIFTY 50" else None
+        a = build_analysis(fetch_recent(algo_cfg.pref, client, algo_cfg.interval, BARS_FETCHED, cfg.data), cfg, bias)
         cache[label] = (time.monotonic(), a)
         return a
     return fn

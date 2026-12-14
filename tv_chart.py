@@ -8,6 +8,7 @@ from pathlib import Path
 import pandas as pd
 import streamlit as st
 
+from candlestick_patterns import PATTERNS, active_patterns
 from config import AppConfig
 from risk_management import TradePlan
 
@@ -74,6 +75,20 @@ def tv_payload(d: pd.DataFrame, extra: pd.DataFrame | None, cfg: AppConfig, inte
         markers += [dict(t=t, pos=pos, color=col, shape=shape, text=f"BUY {label} {sc:.0f}") for t, sc in dict(zip(times, scores)).items()]
     markers.sort(key=lambda m: m["t"])
 
+    # Candle info for the hover readout: pattern names per candle and the plan of each signal (same details the Plotly chart shows on hover).
+    info: dict[int, dict] = {}
+    pat_names = ([(n, direction == "bull") for n, (direction, _, _) in PATTERNS.items() if n in active_patterns(cfg.patterns) and f"p_{n}" in src]
+                 if marker_df is None else [])
+    for name, bull in pat_names:
+        hit = src[src[f"p_{name}"].fillna(False).astype(bool)]
+        for t in _secs(hit.index):
+            info.setdefault(t, {}).setdefault("pat", []).append([name, bull])
+            markers.append(dict(t=t, pos="belowBar" if bull else "aboveBar", color=UP if bull else DOWN, shape="circle", text=name, small=True))
+    for row_t, r in (zip(_secs(sg.index), sg.itertuples()) if marker_df is None else []):
+        info.setdefault(row_t, {})["sig"] = [r.signal, round(float(r.sig_score), 0), round(float(r.sig_entry), 2), round(float(r.sig_stop), 2),
+                                             round(float(r.sig_t1), 2), round(float(r.sig_t2), 2)]
+    markers.sort(key=lambda m: m["t"])
+
     out_levels = []
     if levels:
         lo, hi = float(v["Low"].min()), float(v["High"].max())
@@ -100,7 +115,7 @@ def tv_payload(d: pd.DataFrame, extra: pd.DataFrame | None, cfg: AppConfig, inte
         candles=[[t, round(o, 4), round(h, 4), round(l, 4), round(c, 4)] for t, (o, h, l, c) in zip(_secs(ohlc.index), ohlc.to_numpy(dtype=float))],
         volume=vol, has_volume=has_vol, lines=lines, has_rsi=True, rsi=_points(v.index, v["rsi"], 2),
         rsi_levels=[[cfg.signal.rsi_overbought, DOWN], [50, "#4b5365"], [cfg.signal.rsi_oversold, UP]],
-        markers=markers, levels=out_levels, last_price=float(last), last_color=UP if last >= ref else DOWN,
+        markers=markers, info=info, levels=out_levels, last_price=float(last), last_color=UP if last >= ref else DOWN,
     )
 
 

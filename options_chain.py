@@ -15,7 +15,6 @@ import yfinance as yf
 import fo_contracts
 from config import AppConfig, OptionsConfig
 from data_provider import DataUnavailable, close_minutes, is_forbidden, market_open, now_local
-from mi_http import SourceError, nse_json
 from risk_management import TradePlan
 
 
@@ -97,25 +96,27 @@ def list_expiries(client, cfg: AppConfig, today: date | None = None, n: int = 4)
             raise DataUnavailable(f"Could not load option expiries: {exc}") from exc
         return sorted(e for e in (date.fromisoformat(x) for x in opts) if e >= today)[:n]
     if client is None:
-        if nse_supported(cfg):
-            return _nse_expiries(cfg, today, n)
         raise DataUnavailable("Log in to Groww to load the options chain")
     found: set[date] = set()
-    try:
-        for k in range(2):
-            y, m = divmod(today.month - 1 + k, 12)
+    for k in range(2):
+        y, m = divmod(today.month - 1 + k, 12)
+        try:
             resp = client.get_expiries(exchange=cfg.data.groww_exchange, underlying_symbol=cfg.data.groww_trading_symbol,
                                        year=today.year + y, month=m + 1)
             found |= {date.fromisoformat(e) for e in (resp or {}).get("expiries", [])}
-    except Exception as exc:
-        if not is_forbidden(exc):
-            raise
-    if not found:                                       # this API key cannot read Groww's expiry endpoint: use the public instruments list
+        except Exception as exc:
+            # Groww rejects next January's request in December ("Year cannot be in the future"); the current month's answer still stands
+            if not (is_forbidden(exc) or (y > 0 and "future" in str(exc).lower())):
+                raise
+    upcoming = sorted(e for e in found if e >= today)[:n]
+    if len(upcoming) < 2:                               # no access to Groww's expiry endpoint, or only the month's last expiry is left: use the public instruments list
         try:
             return fo_contracts.expiries(cfg.data.groww_trading_symbol, today, n, cfg.data.groww_exchange)
         except fo_contracts.ContractsUnavailable as exc:
+            if upcoming:
+                return upcoming
             raise DataUnavailable(str(exc)) from exc
-    return sorted(e for e in found if e >= today)[:n]
+    return upcoming
 
 
 # ----------------------------------------------------------------------------- shared helpers
@@ -153,7 +154,11 @@ def _quote_contract(client, cfg: AppConfig, symbol: str) -> dict | None:
                              trading_symbol=symbol) or {}
     except Exception:
         return None
-    return {"oi_chg": q.get("oi_day_change"), "bid": q.get("bid_price"), "ask": q.get("offer_price")}
+    oi_chg = q.get("oi_day_change")
+    if oi_chg is None and q.get("open_interest") is not None and q.get("previous_open_interest") is not None:
+        oi_chg = q["open_interest"] - q["previous_open_interest"]
+    return {"oi_chg": oi_chg, "bid": q.get("bid_price"), "ask": q.get("offer_price"),
+            "bid_qty": q.get("bid_quantity"), "ask_qty": q.get("offer_quantity"), "chg_pct": q.get("day_change_perc")}
 
 
 def _fetch_groww(client, cfg: AppConfig, expiry: date) -> ChainSnapshot:
@@ -176,7 +181,8 @@ def _fetch_groww(client, cfg: AppConfig, expiry: date) -> ChainSnapshot:
             p = kind.lower()
             row.update({f"{p}_ltp": leg.get("ltp"), f"{p}_oi": leg.get("open_interest") or 0, f"{p}_vol": leg.get("volume") or 0,
                         f"{p}_iv": g.get("iv"), f"{p}_delta": g.get("delta"),
-                        f"{p}_oi_chg": None, f"{p}_bid": None, f"{p}_ask": None, f"{p}_sym": leg.get("trading_symbol")})
+                        f"{p}_oi_chg": None, f"{p}_bid": None, f"{p}_ask": None, f"{p}_bid_qty": None, f"{p}_ask_qty": None,
+                                                f"{p}_chg_pct": None, f"{p}_sym": leg.get("trading_symbol")})
             if leg.get("trading_symbol"):
                 symbols[(row["strike"], kind)] = leg["trading_symbol"]
         rows.append(row)
@@ -195,6 +201,7 @@ def _fetch_groww(client, cfg: AppConfig, expiry: date) -> ChainSnapshot:
                 continue
             p = kind.lower()
             df.at[k, f"{p}_oi_chg"], df.at[k, f"{p}_bid"], df.at[k, f"{p}_ask"] = res["oi_chg"], res["bid"], res["ask"]
+            df.at[k, f"{p}_bid_qty"], df.at[k, f"{p}_ask_qty"], df.at[k, f"{p}_chg_pct"] = res["bid_qty"], res["ask_qty"], res["chg_pct"]
     notes = [f"Change in OI / bid-ask unavailable for {failures} contracts"] if failures else []
     return _finish(df, float(spot), expiry, cfg, step, "Groww", False, notes, [])
 
@@ -242,7 +249,8 @@ def _fetch_yahoo(cfg: AppConfig, expiry: date) -> ChainSnapshot:
         iv = iv.where(iv >= 1.0)                       # Yahoo emits ~0 IV for dead contracts
         out[kind] = pd.DataFrame({
             f"{kind}_ltp": mid, f"{kind}_oi": f["openInterest"].fillna(0).astype(int), f"{kind}_vol": f["volume"].fillna(0).astype(int),
-            f"{kind}_iv": iv, f"{kind}_bid": bid.replace(0, np.nan), f"{kind}_ask": ask.replace(0, np.nan), f"{kind}_oi_chg": np.nan},
+            f"{kind}_iv": iv, f"{kind}_bid": bid.replace(0, np.nan), f"{kind}_ask": ask.replace(0, np.nan), f"{kind}_oi_chg": np.nan,
+            f"{kind}_bid_qty": np.nan, f"{kind}_ask_qty": np.nan, f"{kind}_chg_pct": f.get("percentChange", np.nan)},
             index=f.index)
         out[kind][f"{kind}_delta"] = [bs_delta(spot, k, years, v, kind.upper(), rate=0.045) for k, v in zip(f.index, iv)]
         last_trade[kind] = f["lastTradeDate"]
@@ -269,83 +277,11 @@ def _fetch_yahoo(cfg: AppConfig, expiry: date) -> ChainSnapshot:
     return _finish(df, spot, expiry, cfg, step, "Yahoo", True, notes, problems)
 
 
-# ----------------------------------------------------------------------------- NSE public website (India, no login)
-NSE_OPTION_SYMBOLS = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY"}
-
-
-def nse_supported(cfg: AppConfig) -> bool:
-    """NSE's public option chain covers the NSE index options (not BSE Sensex, not stocks here)."""
-    return cfg.data.market == "IN" and cfg.data.groww_exchange == "NSE" and (cfg.data.groww_trading_symbol or "") in NSE_OPTION_SYMBOLS
-
-
-def _nse_expiries(cfg: AppConfig, today: date, n: int) -> list[date]:
-    try:
-        j = nse_json("/api/option-chain-contract-info", {"symbol": cfg.data.groww_trading_symbol})
-    except SourceError as exc:
-        raise DataUnavailable(str(exc)) from exc
-    exps = sorted({datetime.strptime(x, "%d-%b-%Y").date() for x in j.get("expiryDates", [])})
-    return [e for e in exps if e >= today][:n]
-
-
-def _fetch_nse(cfg: AppConfig, expiry: date) -> ChainSnapshot:
-    try:
-        j = nse_json("/api/option-chain-v3", {"type": "Indices", "symbol": cfg.data.groww_trading_symbol, "expiry": expiry.strftime("%d-%b-%Y")})
-    except SourceError as exc:
-        raise DataUnavailable(str(exc)) from exc
-    rec = j.get("records") or {}
-    spot = rec.get("underlyingValue")
-    data = [r for r in rec.get("data", []) if r.get("expiryDates") in (None, expiry.strftime("%d-%b-%Y"))]
-    if not data or not spot:
-        raise DataUnavailable("NSE option chain response was empty")
-    spot = float(spot)
-    now = now_local(cfg.data)
-    years = max((datetime.combine(expiry, datetime.min.time()) + timedelta(minutes=close_minutes(cfg.data)) - now).total_seconds(), 0) / (365 * 86400)
-    rows = []
-    for r in data:
-        row = {"strike": round(float(r["strikePrice"]), 4)}
-        for kind in ("CE", "PE"):
-            leg, p = r.get(kind) or {}, kind.lower()
-            iv = leg.get("impliedVolatility") or None            # NSE sends 0 for contracts with no meaningful IV
-            bid, ask = leg.get("buyPrice1") or None, leg.get("sellPrice1") or None
-            row.update({f"{p}_ltp": leg.get("lastPrice"), f"{p}_oi": int(leg.get("openInterest") or 0), f"{p}_vol": int(leg.get("totalTradedVolume") or 0),
-                        f"{p}_iv": iv, f"{p}_oi_chg": leg.get("changeinOpenInterest"), f"{p}_bid": bid, f"{p}_ask": ask,
-                        f"{p}_delta": bs_delta(spot, row["strike"], years, iv, kind, rate=0.065) if iv else None})
-        rows.append(row)
-    df = pd.DataFrame(rows).drop_duplicates("strike").set_index("strike").sort_index()
-    near = df.index[(df.index > spot * 0.9) & (df.index < spot * 1.1)].to_numpy(dtype=float)
-    step = float(np.min(np.diff(near))) if len(near) > 1 else cfg.data.strike_step
-    notes = [f"NSE public website feed (timestamp {rec.get('timestamp', 'n/a')}). It is unofficial and may lag the exchange; "
-             "log in to Groww for broker-grade data.", "Greeks are estimated from the implied volatility (Black-Scholes)."]
-    return _finish(df, spot, expiry, cfg, step, "NSE", True, notes, [])
-
-
-def _attach_symbols(df: pd.DataFrame, cfg: AppConfig, expiry: date) -> bool:
-    """Add Groww trading symbols (ce_sym / pe_sym) to a chain that came from another source, so its contracts can be ordered."""
-    try:
-        m = fo_contracts.symbols(cfg.data.groww_trading_symbol, expiry, now_local(cfg.data).date(), cfg.data.groww_exchange)
-    except fo_contracts.ContractsUnavailable:
-        return False
-    for kind in ("CE", "PE"):
-        df[f"{kind.lower()}_sym"] = [m.get((float(k), kind)) for k in df.index]
-    return True
-
-
 def fetch_chain(client, cfg: AppConfig, expiry: date) -> ChainSnapshot:
     if cfg.data.options_source == "yahoo":
         return _fetch_yahoo(cfg, expiry)
     if cfg.data.options_source == "groww" and client is not None:
-        try:
-            return _fetch_groww(client, cfg, expiry)
-        except DataUnavailable as exc:
-            if not (is_forbidden(exc) and nse_supported(cfg)):
-                raise
-            snap = _fetch_nse(cfg, expiry)               # Groww refused the chain endpoint (403): NSE's public chain + Groww's symbols
-            if _attach_symbols(snap.df, cfg, expiry):
-                snap.notes.insert(0, "Groww denied access to its option-chain endpoint (HTTP 403), so prices come from NSE's public feed (delayed). "
-                                     "Contract symbols come from Groww's instruments list; order prices use Groww live quotes.")
-            return snap
-    if cfg.data.options_source == "groww" and nse_supported(cfg):
-        return _fetch_nse(cfg, expiry)
+        return _fetch_groww(client, cfg, expiry)
     raise DataUnavailable("Log in to Groww to load the options chain" if cfg.data.options_source == "groww"
                           else "This instrument has no listed options")
 

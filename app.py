@@ -16,7 +16,7 @@ st.set_page_config(page_title="Market Signals", page_icon=":material/candlestick
 inject_css()
 
 # Widget/state prefixes that hold market-specific values (currency, symbols, risk sizes).
-_MARKET_STATE_PREFIXES = ("sg_", "lv_", "pr_", "live_", "cfg_", "tr_", "mi_", "bm_")
+_MARKET_STATE_PREFIXES = ("sg_", "lv_", "pr_", "live_", "cfg_", "tr_", "mi_", "bm_", "oci_")
 _MARKET_STATE_KEYS = ("watch", "custom_symbols", "out")
 
 _LOGO = ('<svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M5 2v16M15 4v13" stroke="#22c55e" stroke-width="1.4"/>'
@@ -29,7 +29,8 @@ def build_pages(market_key: str) -> dict[str, list]:
     return {
         "Trade": [P(pg.fo_trading, "F&O Trading", "bolt", "fo-trading")] if market_key == "IN" and MARKETS[market_key].has_groww else [],
         "Market": [P(pg.home, "Live Signal", "sensors", "live-signal", default=True)]
-                  + ([P(pg.market_intel, "Market Overview", "hub", "market-intelligence"), P(pg.benchmark, "Quick Checklist", "checklist", "benchmark-call-put")]
+                  + ([P(pg.market_intel, "Market Overview", "hub", "market-intelligence"), P(pg.option_chain_intel, "Option Chain Intelligence", "query_stats", "option-chain-intelligence"),
+                      P(pg.benchmark, "Quick Checklist", "checklist", "benchmark-call-put")]
                      if market_key == "IN" else [])
                   + [P(pg.prediction, "Tomorrow's Prediction", "auto_graph", "tomorrow"), P(pg.track, "Track Record", "fact_check", "track-record")],
         "Explore": [P(pg.watchlist, "Watchlist", "visibility", "watchlist"), P(pg.options, "Options Chain", "table_chart", "options-chain"),
@@ -45,6 +46,7 @@ NAV_HINT = {
     "fo-trading": "Groww F&O account, option chain, auto-trading algo",
     "live-signal": "Buy a Call or Put right now?",
     "market-intelligence": "World markets, FII/DII, news: where may Nifty go?",
+    "option-chain-intelligence": "Live NIFTY option chain: Call, Put or no trade?",
     "benchmark-call-put": "Simple checklist: gap, trend, VWAP... gives Call or Put",
     "tomorrow": "Will the market close up or down tomorrow?",
     "track-record": "How many past signals won or lost",

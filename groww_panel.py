@@ -237,10 +237,10 @@ def render_sidebar() -> None:
     if client is None:
         with st.expander("🔐 Connect Groww (live India data)", expanded=bool(st.session_state.get("groww_error"))):
             _login_form()
-        st.caption("Not connected - using delayed Yahoo data.")
+        st.caption("Not connected - Indian market data needs a Groww login.")
     else:
         st.success("🟢 Groww connected" + (" (auto-login)" if st.session_state.get("g_auto") else ""))
-        st.caption("If a chart still says Yahoo, press the test: it shows exactly which Groww data call fails and why.")
+        st.caption("If a chart shows no data, press the test: it shows exactly which Groww data call fails and why.")
         st.button("Test Groww data access", on_click=_test_access, width="stretch", key="groww_test_btn")
         for label, ok, detail in st.session_state.get("groww_diag", []):
             (st.success if ok else st.error)(f"{label}: {detail}")

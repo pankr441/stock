@@ -6,6 +6,7 @@ import fo_view
 import groww_panel
 import live_view
 import mi_view
+import oci_view
 import prediction_view
 import signals_view as sv
 from signal_explainer import GLOSSARY
@@ -35,7 +36,7 @@ def _word(label: str) -> str:
 
 def fo_trading() -> None:
     c = _ctx()
-    page_header("F&O Trading", "Your Groww F&O account with live NIFTY / BANK NIFTY charts and option chain, plus an algorithm that can buy Calls and Puts "
+    page_header("F&O Trading", "Your Groww F&O account with live NIFTY charts and option chain, plus an algorithm that can buy Calls and Puts "
                 "and manage the exits. Paper mode by default; real orders only after you arm Live mode.",
                 pill("Paper by default", "acc") + pill("Manual mode always available", "flat"))
     fo_view.render(c)
@@ -46,6 +47,13 @@ def home() -> None:
     _header(c, "Live Signal", f"Is now a good time to buy a {_word(c.cfg.data.call_label)} or a {_word(c.cfg.data.put_label)}? "
                               "The answer below updates live.")
     sv.live_signal_page(c.cfg, c.pref, c.interval, c.view, c.store)
+
+
+def option_chain_intel() -> None:
+    c = _ctx()
+    _header(c, "Option Chain Intelligence", "Reads the live NIFTY option chain (open interest, change in OI, PCR, IV, volume) together with price action and indicators, "
+                                            "and tells you whether conditions favour BUY CALL, BUY PUT or NO TRADE - with the reasons.")
+    oci_view.render(c)
 
 
 def market_intel() -> None:
@@ -151,6 +159,7 @@ def help_page() -> None:
 |---|---|
 | **Live Signal** | Should I buy a Call or a Put right now? (For Nifty 50 it also shows whether Market Overview agrees - for information only.) |
 | **Market Overview** (India) | What are world markets, big investors (FII/DII), options, the economy and news saying, all added up into one score? |
+| **Option Chain Intelligence** (India) | What is the live NIFTY option chain saying (support, resistance, PCR, OI build-up)? Does it favour BUY CALL, BUY PUT or NO TRADE, and why? |
 | **Quick Checklist** (India) | A simple checklist (gap, yesterday's high/low, VWAP, trend, moving averages...). Does it say Call or Put, and did that work in the past? |
 | **Tomorrow's Prediction** | Will the market go up or down next day? How reliable is that? |
 | **Track Record** | How often have the signals been right? |

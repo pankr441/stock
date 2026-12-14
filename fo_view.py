@@ -14,17 +14,19 @@ import streamlit as st
 
 from analysis import analyze
 import fo_contracts
-from config import DataConfig
-from data_provider import client_token, market_open, now_local
+from config import INTERVAL_MINUTES, DataConfig
+from data_provider import cached_recent, client_token, market_open, now_local
+from live_stream import feed_status, get_hub, tick_candles
 from fo_algo import HARD_MAX_LOTS, LIVE_PHRASE, AlgoConfig
 from fo_broker import GrowwBroker
 from fo_engine import AutoTrader, make_analysis_fn, make_chain_fn
 from markets import MARKETS, build_config
+import oci_view
 from options_chain import fetch_chain, list_expiries, moneyness
 from tv_chart import render_tv_chart, tv_payload
 from ui_kit import esc, kpi, md, pill
 
-LABELS = ("NIFTY 50", "BANK NIFTY")
+LABELS = ("NIFTY 50",)
 _D = AlgoConfig()
 
 _CSS = """<style>
@@ -82,7 +84,13 @@ def _algo_cfg(ctx) -> AlgoConfig:
     ss = st.session_state
     names = {f.name for f in fields(AlgoConfig)} - {"underlyings", "interval", "no_entry_after", "square_off", "product", "pref", "poll_s"}
     vals = {n: ss.get(f"fo_{n}", getattr(_D, n)) for n in names}
-    return replace(_D, underlyings=tuple(ss.get("fo_underlyings", LABELS)), interval=ctx.interval, pref=ctx.pref, **vals)
+    return replace(_D, underlyings=LABELS, interval=ctx.interval, pref=ctx.pref, **vals)
+
+
+def _chain_gate(label: str, direction: str) -> tuple[bool, str]:
+    if label != "NIFTY 50":
+        return False, f"No option-chain signal for {label}"
+    return oci_view.get_service().confirms(direction)
 
 
 def _inr(x: float, sign: bool = False) -> str:
@@ -112,20 +120,44 @@ def _signal_card(a, label: str, trader: AutoTrader) -> None:
 
 
 def _chart_block(ctx, label: str, cfg, client, trader: AutoTrader) -> None:
-    @st.fragment(run_every=15)
+    @st.fragment(run_every=3)
     def body() -> None:
         try:
-            a = analyze(ctx.pref, client_token(client), ctx.interval, cfg, _client=client)
+            bias = oci_view.get_service().option_bias(INTERVAL_MINUTES[ctx.interval]) if label == "NIFTY 50" else None
+            a = analyze(ctx.pref, client_token(client), ctx.interval, cfg, _client=client, option_bias=bias)
         except Exception as exc:
             st.error(f"Market data unavailable: {exc}")
             return
-        chg = a.price - a.prev_close
-        st.markdown(f"### {label} &nbsp; ₹{a.price:,.2f} &nbsp; <span style='color:{'#22c55e' if chg >= 0 else '#ef4444'};font-size:1rem'>"
-                    f"{chg:+,.2f} ({a.day_change_pct:+.2f}%)</span> &nbsp; {pill(a.md.status, 'up' if a.md.status == 'LIVE' else 'warn')}",
+        # Same live feed as the Live Signal page: ticks build the forming candle, so the chart moves between candle closes.
+        hub, is_open = get_hub(), market_open(cfg.data)
+        use_groww = cfg.data.groww_enabled and client is not None and ctx.pref in ("auto", "groww")
+        key = f"groww:{cfg.data.groww_trading_symbol}" if use_groww else cfg.data.yahoo_symbol
+        if is_open and use_groww:
+            hub.watch_groww(key, client, cfg.data.groww_exchange, cfg.data.groww_trading_symbol)
+        now_ts = time.time()
+        ticks = hub.ticks(key, since=now_ts - 8 * 3600) if is_open and use_groww else []
+        last = hub.last(key) if is_open and use_groww else None
+        status, detail = feed_status(last.ts if last else None, is_open, now_ts, bool(hub.error(key)))
+        seed = a.forming.iloc[-1] if len(a.forming) else None
+        extra = tick_candles(ticks, a.interval_min, cfg.data, after=a.d.index[-1], forming_seed=seed)
+        if extra.empty and len(a.forming):
+            extra = a.forming[["Open", "High", "Low", "Close"]]
+        price = last.price if last else a.price
+        try:
+            minutes = cached_recent(ctx.pref, client_token(client), "1m", 1200, cfg.data, _client=client).df
+        except Exception:
+            minutes = None
+        chg = price - a.prev_close
+        pct = chg / a.prev_close * 100 if a.prev_close else 0.0
+        st.markdown(f"### {label} &nbsp; ₹{price:,.2f} &nbsp; <span style='color:{'#22c55e' if chg >= 0 else '#ef4444'};font-size:1rem'>"
+                    f"{chg:+,.2f} ({pct:+.2f}%)</span> &nbsp; {pill(status, 'up' if status == 'LIVE' else 'warn')}",
                     unsafe_allow_html=True)
         dec = a.decision
-        render_tv_chart(tv_payload(a.d, None, cfg, a.interval_min, a.levels, dec.plan, dec.signal_time, a.price, a.prev_close,
-                                   ctx.view["bars"], height=470), key=f"fo_tv_{label}")
+        plan = dec.plan if status in ("LIVE", "QUIET") else None
+        render_tv_chart(tv_payload(a.d, extra, cfg, a.interval_min, a.levels, plan, dec.signal_time, price, a.prev_close,
+                                   ctx.view["bars"], height=470, minutes=minutes), key=f"fo_tv_{label}")
+        if detail:
+            st.caption(detail)
         _signal_card(a, label, trader)
     body()
 
@@ -201,7 +233,8 @@ def _setting_widgets(ctx, trader: AutoTrader) -> None:
         c = st.columns(2)
         c[0].toggle("Buy automatically on signals", _D.auto_entry, key="fo_auto_entry", help="Off = the algo watches only; you place trades yourself.")
         c[1].toggle("Avoid expiry day", _D.avoid_expiry_day, key="fo_avoid_expiry_day", help="Use the next expiry when the nearest one is today (options decay very fast on expiry day).")
-        st.pills("Trade these indices", list(LABELS), selection_mode="multi", default=list(LABELS), key="fo_underlyings")
+        st.toggle("Confirm with option chain", _D.require_chain_confirm, key="fo_require_chain_confirm",
+                  help="Buy only when Option Chain Intelligence gives the same direction (Call/Put). Otherwise the entry is skipped and the reason is logged.")
         c = st.columns(2)
         c[0].number_input("Minimum signal score", 50.0, 100.0, _D.min_score, 1.0, key="fo_min_score",
                           help="Only trade signals scoring at least this much out of 100. Higher = fewer but stronger setups.")
@@ -211,7 +244,7 @@ def _setting_widgets(ctx, trader: AutoTrader) -> None:
         c[0].number_input("Lots per trade", 1, HARD_MAX_LOTS, _D.lots, 1, key="fo_lots")
         c[1].number_input("Never more than (lots)", 1, HARD_MAX_LOTS, _D.max_lots, 1, key="fo_max_lots")
         c[2].number_input("Open positions at once", 1, 5, _D.max_open_positions, 1, key="fo_max_open_positions")
-        st.caption(f"1 lot = NIFTY {lots_info['NIFTY 50']} units, BANK NIFTY {lots_info['BANK NIFTY']} units (taken from Groww's contract list when available).")
+        st.caption(f"1 lot = NIFTY {lots_info['NIFTY 50']} units (taken from Groww's contract list when available).")
 
     with st.expander("How to exit", expanded=False):
         c = st.columns(2)
@@ -541,11 +574,15 @@ def _right_panel(ctx, label: str, cfg, client, trader: AutoTrader, data_broker: 
 
 
 # ============================================================================= page
+def _toggle_drawer() -> None:
+    st.session_state["fo_drawer"] = not st.session_state.get("fo_drawer", False)
+
+
 def render(ctx) -> None:
     md(_CSS)
     client = st.session_state.get("groww")
     if ctx.market_key != "IN":
-        st.info("F&O Trading is built for the Indian market (NIFTY / BANK NIFTY options on Groww). Switch the market in the sidebar to India.")
+        st.info("F&O Trading is built for the Indian market (NIFTY options on Groww). Switch the market in the sidebar to India.")
         return
     if client is None:
         st.info("Connect your Groww account from the sidebar (🔐 Connect Groww) to see your F&O account, option chain and run the algo. "
@@ -557,21 +594,28 @@ def render(ctx) -> None:
     feed_key = (client_token(client), algo.interval, algo.pref, tuple(sorted((k, v.risk.lot_size, v.signal.moderate_threshold) for k, v in app_cfgs.items())))
     if st.session_state.get("fo_feed_key") != feed_key:
         st.session_state["fo_feed_key"] = feed_key
-        st.session_state["fo_feeds"] = (make_analysis_fn(client, app_cfgs, algo), make_chain_fn(client, app_cfgs))
+        st.session_state["fo_feeds"] = (make_analysis_fn(client, app_cfgs, algo, bias_fn=oci_view.get_service().option_bias), make_chain_fn(client, app_cfgs))
     data_broker = GrowwBroker(client)
+    trader.chain_gate = _chain_gate
     trader.configure(algo, app_cfgs, *st.session_state["fo_feeds"], data_broker)
 
     _top_strip(trader, data_broker)
     label = st.segmented_control("Index", list(LABELS), default=LABELS[0], key="fo_u", label_visibility="collapsed") or LABELS[0]
-    left, right = st.columns([1.55, 1], gap="medium")
+    open_ = st.session_state.get("fo_drawer", False)
+    left, right = st.columns([1.55, 1], gap="medium") if open_ else st.columns([24, 1], gap="small")
     with left:
         _chart_block(ctx, label, app_cfgs[label], client, trader)
-        t_algo, t_log = st.tabs(["⚙️ Algorithm", "📋 Activity & P&L"])
+        t_algo, t_log, t_oci = st.tabs(["⚙️ Algorithm", "📋 Activity & P&L", "🧠 Chain intelligence"])
         with t_algo:
             _controls(ctx, trader, client)
         with t_log:
             _activity(trader)
+        with t_oci:
+            oci_view.render(ctx)
     with right:
-        _right_panel(ctx, label, app_cfgs[label], client, trader, data_broker)
+        st.button("▶" if open_ else "◀", key="fo_drawer_btn", on_click=_toggle_drawer, width="stretch",
+                  help="Hide the option chain, positions, orders and funds panel" if open_ else "Open the option chain, positions, orders and funds panel")
+        if open_:
+            _right_panel(ctx, label, app_cfgs[label], client, trader, data_broker)
     st.caption("Educational tool, not investment advice. Options can lose their entire premium. Backtests of this signal engine have been modest "
                "(roughly 45% win rate), so start in Paper mode and verify the results yourself before using real money.")

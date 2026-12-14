@@ -251,11 +251,12 @@ class YahooSource:
 
 # ----------------------------------------------------------------------------- public API
 def _choose(pref: str, client, cfg: DataConfig):
-    if pref == "groww" and (client is None or not cfg.groww_enabled):
-        raise DataUnavailable("Groww is only available for the Indian market and requires a login." if not cfg.groww_enabled
-                              else "Groww is selected as the provider but you are not logged in.")
-    if pref in ("groww", "auto") and client is not None and cfg.groww_enabled:
+    if cfg.groww_enabled:                                # Indian market: Groww is the only price source (no Yahoo fallback)
+        if client is None:
+            raise DataUnavailable("Connect your Groww account (sidebar) to load market data.")
         return GrowwSource(client, cfg)
+    if pref == "groww":
+        raise DataUnavailable("Groww is only available for the Indian market and requires a login.")
     return YahooSource(cfg)
 
 
@@ -295,25 +296,18 @@ def _attach_volume(df: pd.DataFrame, src, start, end, interval, cfg: DataConfig,
 
 
 def fetch_recent(pref: str, client, interval: str, bars: int, cfg: DataConfig) -> MarketData:
-    """Latest `bars` worth of candles. Falls back from Groww to Yahoo (and says so)."""
+    """Latest `bars` worth of candles from Groww (India) or Yahoo (other markets)."""
     now = now_local(cfg)
     start = now - timedelta(days=_span_days(interval, bars, cfg))
     notes: list[str] = []
     src = _choose(pref, client, cfg)
     tick = ltp = chg = prev = None
-    try:
-        df = src.candles(start, now, interval)
-        if isinstance(src, GrowwSource):
-            try:
-                ltp, chg, tick = src.quote()
-            except Exception as exc:
-                notes.append(f"Groww quote failed: {exc}")
-    except DataUnavailable as exc:
-        if pref != "auto" or not isinstance(src, GrowwSource):
-            raise
-        notes.append(f"Groww failed ({exc}); fell back to Yahoo")
-        src = YahooSource(cfg)
-        df = src.candles(start, now, interval)
+    df = src.candles(start, now, interval)
+    if isinstance(src, GrowwSource):
+        try:
+            ltp, chg, tick = src.quote()
+        except Exception as exc:
+            notes.append(f"Groww quote failed: {exc}")
     if isinstance(src, YahooSource):
         q = yahoo_quote(cfg.yahoo_symbol)
         if q:
@@ -335,14 +329,7 @@ def fetch_history(pref: str, client, interval: str, start: date, end: date, warm
     e = datetime.combine(end, datetime.min.time()) + timedelta(hours=23, minutes=59)
     e = min(e, now_local(cfg))
     src = _choose(pref, client, cfg)
-    try:
-        df = src.candles(s, e, interval)
-    except DataUnavailable as exc:
-        if pref != "auto" or not isinstance(src, GrowwSource):
-            raise
-        notes.append(f"Groww failed ({exc}); fell back to Yahoo")
-        src = YahooSource(cfg)
-        df = src.candles(s, e, interval)
+    df = src.candles(s, e, interval)
     volume_source = "none (this instrument has no volume)" if df["Volume"].sum() == 0 else "Exchange feed"
     return MarketData(df, src.name, "HISTORICAL", "Historical data", interval, df["Volume"].sum() > 0,
                       volume_source, now_local(cfg), notes=notes)

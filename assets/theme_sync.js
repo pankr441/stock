@@ -49,6 +49,7 @@ function viaStorage(target) {
 export default function (component) {
   const n = (component.data && component.data.n) || 0;
   const paths = (component.data && component.data.paths) || [];
+  document.documentElement.dataset.skin = (component.data && component.data.skin) || "default";
   if (!window.__themeSync) {
     const root = document.documentElement;
     const apply = () => {

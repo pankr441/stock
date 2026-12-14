@@ -20,6 +20,9 @@ FACTOR_LABEL = {"vwap": "Price vs VWAP", "ema": "EMA trend", "rsi": "RSI", "macd
                 "pattern": "Candlestick pattern", "breakout": "S/R breakout", "volume": "Volume confirmation"}
 
 
+OPTIONS_LABEL = "Option chain (OI, change in OI, PCR)"
+
+
 def prepare(raw: pd.DataFrame, cfg: AppConfig) -> pd.DataFrame:
     """OHLCV -> frame with indicators, pattern flags (p_<name>) and S/R state."""
     d = compute_indicators(raw, cfg.indicators)
@@ -91,18 +94,68 @@ def _time_ok(index: pd.DatetimeIndex, interval_min: int, cfg: AppConfig) -> pd.S
     return pd.Series(ok, index=index)
 
 
+def _reversal(d: pd.DataFrame, cfg: AppConfig, sign: int) -> pd.Series:
+    """Counter-trend turn the trend-following factors only confirm late.
+
+    1) Washout bounce: a sharp move away from the recent extreme (>= reversal_drop_atr ATR) is rejected, and the
+       latest candle closes back by >= reversal_bounce_atr ATR in the new direction with RSI turning.
+    2) EMA reclaim: price closes back through the slow EMA after being on the other side, with RSI and MACD agreeing.
+    """
+    s = cfg.signal
+    p = cfg.indicators.ema_periods
+    slow = d[f"ema_{p[1]}"]
+    c, o, atr, rsi = d["Close"], d["Open"], d["atr"], d["rsi"]
+    if sign > 0:
+        extreme = d["Low"].rolling(3).min()
+        run = d["High"].rolling(8).max() - extreme
+        bounce = c - extreme
+        turn = (c > o) & (c > c.shift(1)) & (rsi > rsi.shift(1)) & (rsi.rolling(3).min() < 45)
+        reclaim = (c > slow) & (c.shift(1) <= slow.shift(1)) & (c > o) & (rsi >= 50) & (d["macd_hist"] > d["macd_hist"].shift(1))
+    else:
+        extreme = d["High"].rolling(3).max()
+        run = extreme - d["Low"].rolling(8).min()
+        bounce = extreme - c
+        turn = (c < o) & (c < c.shift(1)) & (rsi < rsi.shift(1)) & (rsi.rolling(3).max() > 55)
+        reclaim = (c < slow) & (c.shift(1) >= slow.shift(1)) & (c < o) & (rsi <= 50) & (d["macd_hist"] < d["macd_hist"].shift(1))
+    washout = (run >= s.reversal_drop_atr * atr) & (bounce >= s.reversal_bounce_atr * atr) & turn
+    if not s.reversal_strict:
+        return (washout | reclaim).fillna(False)
+    h, l, po, pc = d["High"], d["Low"], o.shift(1), c.shift(1)
+    rng = (h - l).replace(0, np.nan)
+    if sign > 0:
+        wick = (np.minimum(o, c) - l) / rng >= 0.5
+        engulf = (pc < po) & (c > po) & (o <= pc)
+    else:
+        wick = (h - np.maximum(o, c)) / rng >= 0.5
+        engulf = (pc > po) & (c < po) & (o >= pc)
+    strict = washout & (wick | wick.shift(1, fill_value=False) | engulf)
+    if d.attrs.get("has_volume"):
+        strict &= d["rel_vol"].rolling(3).max() >= s.reversal_volume_mult
+    return strict.fillna(False)
+
+
 def score_bars(d: pd.DataFrame, cfg: AppConfig, interval_min: int) -> pd.DataFrame:
     """Add score/confirmation/signal columns for every bar."""
     s = cfg.signal
     fr = _factor_fractions(d, cfg)
     avail = [f for f in FACTORS if f in fr["bull"]]
     total_w = sum(s.weights[f] for f in avail) or 1
+    # The option-chain factor exists only on bars where live chain data was recorded; other bars are scored on the technical factors alone.
+    has_opt = s.options_weight > 0 and "opt_bull" in d.columns and d["opt_bull"].notna().any()
+    if has_opt:
+        total_w = total_w + s.options_weight * d["opt_bull"].notna().astype(float)
     out = d.copy()
     for side in ("bull", "bear"):
         pts = sum(fr[side][f] * s.weights[f] for f in avail)
+        conf = sum((fr[side][f] >= 0.5).astype(int) for f in avail)
+        if has_opt:
+            opt = d[f"opt_{side}"]
+            pts = pts + opt.fillna(0.0) * s.options_weight
+            conf = conf + (opt >= 0.5).astype(int)
+            out[f"{side}_f_options"] = opt
         penal = np.where(d["bb_pct"] >= 1, s.chase_penalty, 1.0) if side == "bull" else np.where(d["bb_pct"] <= 0, s.chase_penalty, 1.0)
         out[f"{side}_score"] = (pts / total_w * 100 * penal).clip(0, 100)
-        out[f"{side}_conf"] = sum((fr[side][f] >= 0.5).astype(int) for f in avail)
+        out[f"{side}_conf"] = conf
         out[f"{side}_trigger"] = (fr[side]["pattern"] > 0) | (fr[side]["breakout"] > 0)
         for f in avail:
             out[f"{side}_f_{f}"] = fr[side][f]
@@ -116,6 +169,12 @@ def score_bars(d: pd.DataFrame, cfg: AppConfig, interval_min: int) -> pd.DataFra
               & (out[f"{side}_score"] - out[f"{other}_score"] >= s.score_margin) & valid & time_ok)
         if s.require_trigger:
             ok &= out[f"{side}_trigger"]
+        if s.reversal_enabled:
+            rev = _reversal(d, cfg, sign) & valid & time_ok
+            out[f"{side}_reversal"] = rev
+            out[f"{side}_score"] = np.where(rev, np.maximum(out[f"{side}_score"], s.reversal_score), out[f"{side}_score"])
+            out[f"{side}_conf"] = np.where(rev, np.maximum(out[f"{side}_conf"], s.min_confirmations), out[f"{side}_conf"])
+            ok = ok | rev
         raw[ok.to_numpy()] = sign
     out["raw_action"] = np.select([raw == 1, raw == -1], ["CE", "PE"], default="")
     return out
@@ -153,9 +212,11 @@ def generate_signals(d: pd.DataFrame, cfg: AppConfig, interval_min: int) -> pd.D
     reject = np.full(n, "", dtype=object)
     cols = {k: np.full(n, np.nan) for k in ("sig_entry", "sig_stop", "sig_t1", "sig_t2", "sig_score")}
     last = {"CE": -10**9, "PE": -10**9}
+    retry = False                                  # previous bar's setup was refused by the risk plan, so a still-valid setup may try again
     for t in range(n):
         side = raw[t]
-        if not side or (t > 0 and raw[t - 1] == side):
+        was_retry, retry = retry, False
+        if not side or (t > 0 and raw[t - 1] == side and not was_retry):
             continue
         if t - last[side] <= cfg.signal.cooldown_bars:
             reject[t] = f"Cooldown: same-direction signal {t - last[side]} bars ago"
@@ -163,6 +224,7 @@ def generate_signals(d: pd.DataFrame, cfg: AppConfig, interval_min: int) -> pd.D
         plan, why = _plan_from_arrays(lo, hi, atr, res, sup, t, side, c[t], cfg)
         if plan is None:
             reject[t] = why
+            retry = True
             continue
         sig[t] = side
         last[side] = t
@@ -206,6 +268,10 @@ def factor_table(row: pd.Series, cfg: AppConfig) -> pd.DataFrame:
         w = cfg.signal.weights[f]
         rows.append({"Factor": FACTOR_LABEL[f], "Weight": w, "Bullish pts": round(row[f"bull_f_{f}"] * w, 1),
                      "Bearish pts": round(row[f"bear_f_{f}"] * w, 1), "Note": ""})
+    if "bull_f_options" in row.index:
+        w, ok = cfg.signal.options_weight, pd.notna(row["bull_f_options"])
+        rows.append({"Factor": OPTIONS_LABEL, "Weight": w, "Bullish pts": round(row["bull_f_options"] * w, 1) if ok else np.nan,
+                     "Bearish pts": round(row["bear_f_options"] * w, 1) if ok else np.nan, "Note": "" if ok else "No live option-chain data for this candle"})
     return pd.DataFrame(rows)
 
 

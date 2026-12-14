@@ -95,7 +95,7 @@ function build(root, data) {
     });
   };
   const obs = new MutationObserver(retheme);
-  obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  obs.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme", "data-skin"] });
   retheme();
 
   // Under the mouse: the exact 1-minute bar when the chart is built from bigger candles, otherwise the candle itself.
@@ -137,6 +137,19 @@ function build(root, data) {
     });
     legend.append(row);
 
+    // Candle info: patterns on the candle under the cursor (or the latest one) and the plan if a signal fired on it.
+    const t0 = param && param.time ? param.time : (st.lastBar ? st.lastBar.time : null);
+    const inf = t0 !== null && st.info ? st.info[t0] : null;
+    if (inf) {
+      const box = el("div", "white-space:nowrap;font-size:11.5px");
+      if (inf.sig) {
+        const [side, sc, e, sl, t1, t2] = inf.sig, c = side === "CE" ? UP : DN;
+        box.append(el("span", `margin-right:12px;color:${c};font-weight:700`, `BUY ${side === "CE" ? "CALL" : "PUT"} score ${sc}`),
+                   el("span", "margin-right:12px;color:var(--txt2)", `Entry ${price(e)} · SL ${price(sl)} · T1 ${price(t1)} · T2 ${price(t2)}`));
+      }
+      for (const [name, bull] of inf.pat || []) box.append(el("span", `margin-right:10px;color:${bull ? UP : DN}`, `${bull ? "▲" : "▼"} ${name}`));
+      legend.append(box);
+    }
     // Time label on the axis showing the exact minute (the built-in label can only show the candle's start).
     if (m && param.point) {
       tag.textContent = stamp(m.t);
@@ -192,8 +205,9 @@ function update(st, data, firstBuild) {
     return pts.length ? pts[pts.length - 1][1] : null;
   });
   st.marks.setMarkers(data.markers.map((m) => ({
-    time: m.t, position: m.pos, color: m.color, shape: m.shape, text: m.text, size: 1.2,
+    time: m.t, position: m.pos, color: m.color, shape: m.shape, text: m.text, size: m.small ? 0.6 : 1.2,
   })));
+  st.info = data.info || {};
 
   st.price.forEach((pl) => st.candle.removePriceLine(pl));
   st.price = data.levels.map((lv) => st.candle.createPriceLine({

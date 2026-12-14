@@ -170,7 +170,7 @@ def _chain(cfg: AppConfig, client):
     """(snapshot | None, message). Uses the expiry chosen in the Options tab, else the nearest."""
     if cfg.data.options_source == "none":
         return None, "This instrument has no listed options."
-    if cfg.data.options_source == "groww" and client is None and not oc.nse_supported(cfg):
+    if cfg.data.options_source == "groww" and client is None:
         return None, "Log in to Groww (left panel) to load the options chain."
     token = client_token(client)
     try:
@@ -291,11 +291,9 @@ def _chart_notes(a: Analysis, cfg: AppConfig, price: float | None, prev_close: f
         for n in md.notes:
             st.warning(n)
         if _client(cfg) is None:
-            st.info("These candles come from **Yahoo Finance** (delayed) because Groww is not connected. Connect Groww in the sidebar to use its feed.")
-        elif pref == "yahoo":
-            st.info("Groww is connected, but **Data source** (Chart & data options in the sidebar) is set to *yahoo*. Set it to *auto* to use Groww.")
+            st.info("Connect Groww in the sidebar to load Indian market data.")
         else:
-            st.info("Groww is connected but its data could not be used, so Yahoo is shown. The reason is above if one was reported; "
+            st.info("Groww is connected but its data could not be used. The reason is above if one was reported; "
                     "otherwise press **Test Groww data access** in the sidebar to see which call fails.")
     src = minutes if minutes is not None and len(minutes) else a.md.df
     if not is_open and price and len(src):
@@ -726,7 +724,7 @@ def _options(cfg, pref, interval) -> None:
     if src == "none":
         st.info(f"No listed options for {cfg.data.name}. Pick an ETF such as SPY or QQQ to see an options chain.")
         return
-    if src == "groww" and client is None and not oc.nse_supported(cfg):
+    if src == "groww" and client is None:
         st.info("🔐 The options chain comes from your Groww account. Log in using the panel on the left. "
                 "Without it no strike is recommended - nothing is guessed or simulated.")
         return
@@ -864,6 +862,9 @@ def _backtest(cfg, pref, interval) -> None:
         today = now_local(cfg.data).date()
         start = c[0].date_input("From", today - timedelta(days=14), max_value=today, key="sg_bt_start")
         end = c[1].date_input("To", today, max_value=today, key="sg_bt_end")
+        use_chain = c[2].checkbox("Include the option-chain factor (OI, change in OI, PCR)", True, key="sg_bt_chain",
+                                  disabled=cfg.data.name != "NIFTY 50",
+                                  help="Uses the option-chain snapshots recorded by this app, exactly as the live signal does. Days without recorded snapshots stay price-only.")
         c[2].markdown(f"**{cfg.data.name}** · interval **{interval}** · provider **{pref}** · capital {_money(cfg.risk.capital, cfg)}")
         if not st.button("▶ Run backtest", type="primary", key="sg_bt_run"):
             st.info("Choose a date range and run. Yahoo serves ~29 days of 1-min and ~59 days of 5/15/30-min data" + ("; Groww goes further back." if cfg.data.groww_enabled else "."))
@@ -874,7 +875,12 @@ def _backtest(cfg, pref, interval) -> None:
         try:
             with st.spinner("Fetching historical candles and simulating..."):
                 md = cached_history(pref, client_token(client), interval, start, end, 300, cfg.data, _client=client)
-                res, d = backtest_frame(md.df, cfg, INTERVAL_MINUTES[interval], start, end)
+                bias = {}
+                if use_chain and cfg.data.name == "NIFTY 50":
+                    import oci_view
+                    from oci_backtest import option_bias_history
+                    bias = option_bias_history(oci_view.get_service().store, oci_view.D, INTERVAL_MINUTES[interval], start, end)
+                res, d = backtest_frame(md.df, cfg, INTERVAL_MINUTES[interval], start, end, option_bias=bias)
         except DataUnavailable as exc:
             st.error(str(exc))
             return
@@ -883,6 +889,14 @@ def _backtest(cfg, pref, interval) -> None:
             return
         st.markdown(f'<span class="badge b-hist">HISTORICAL</span> &nbsp; {md.source} · {md.interval} candles · {len(d)} bars loaded '
                     f'· volume: {html.escape(md.volume_source)}', unsafe_allow_html=True)
+        in_range = (d.index.normalize() >= pd.Timestamp(start)) & (d.index.normalize() <= pd.Timestamp(end))
+        n_chain = int(d.loc[in_range, "opt_bull"].notna().sum()) if "opt_bull" in d.columns else 0
+        if n_chain:
+            st.success(f"Option-chain factor included on {n_chain} of {int(in_range.sum())} candles in this range (days with recorded chain snapshots). "
+                       "The other candles are price-only.")
+        elif use_chain and cfg.data.name == "NIFTY 50":
+            st.warning("No option-chain snapshots were recorded in this date range, so this backtest is price-only. "
+                       "Keep the Option Chain Intelligence recorder running during market hours to build history.")
         for n in md.notes:
             st.caption(f"ℹ️ {n}")
         s = res.stats

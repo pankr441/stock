@@ -75,6 +75,7 @@ class SignalConfig:
     weights: dict = field(default_factory=_default_weights)
     strong_threshold: float = 80.0    # setup-strength bands, NOT win probabilities
     moderate_threshold: float = 65.0
+    options_weight: float = 15.0      # option-chain factor (OI, change in OI, PCR); counts only on bars where live chain data was recorded, 0 = off
     min_confirmations: int = 4        # independent factors that must agree
     require_trigger: bool = True      # need a pattern or a breakout, not just trend alignment
     score_margin: float = 15.0        # winning side must beat the other side by this much
@@ -88,6 +89,12 @@ class SignalConfig:
     pattern_lookback: int = 3
     avoid_open_minutes: int = 15      # no signals in the opening noise
     avoid_close_minutes: int = 20     # nor into the close
+    reversal_enabled: bool = False    # opt-in: a year of NIFTY backtests lost more with it on (strict or loose)
+    reversal_score: float = 66.0      # score given to a reversal setup (just above the moderate threshold)
+    reversal_drop_atr: float = 3.0    # washout size, in ATR, before a bounce counts
+    reversal_bounce_atr: float = 1.0  # how far price must recover from the extreme, in ATR
+    reversal_strict: bool = True      # washout only, plus a hammer/engulfing candle and (if volume exists) a volume spike
+    reversal_volume_mult: float = 1.5 # volume spike (x average) needed within the last 3 bars in strict mode
     chase_penalty: float = 0.85       # score multiplier when buying above upper BB / selling below lower BB
 
 
@@ -96,7 +103,7 @@ class RiskConfig:
     capital: float = 200_000.0
     max_risk_pct: float = 1.0         # max loss per trade, % of capital
     daily_loss_limit_pct: float = 3.0
-    max_trades_per_day: int = 3
+    max_trades_per_day: int = 1       # fewer trades lost less in both halves of a year of backtests (each trade pays costs and decay)
     sl_atr_mult: float = 1.2
     sl_min_atr: float = 0.7
     sl_max_atr: float = 2.0

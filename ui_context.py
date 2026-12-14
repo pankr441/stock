@@ -67,8 +67,8 @@ def quick_settings(market: MarketSpec) -> tuple[str, str, int, dict]:
         interval = st.selectbox("Candle size", list(INTERVAL_MINUTES), index=2, key="sg_interval",
                                 help="Each candle summarises this much time. 5m is a good balance.")
         if market.has_groww:
-            pref = st.selectbox("Data source", ["auto", "groww", "yahoo"], key="sg_provider",
-                                help="auto = Groww when connected, otherwise Yahoo (delayed)")
+            pref = "groww"
+            st.caption("Data source: Groww")
         else:
             pref = "yahoo"
             st.caption("Data source: Yahoo Finance (may be delayed)")

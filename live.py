@@ -137,7 +137,10 @@ def fetch_symbol(inst: Instrument, label: str, sessions: int, client=None, marke
     iv = INTERVALS[label]
     out = SymbolData(inst)
     full, note = None, ""
-    if client is not None and market == "IN":
+    if market == "IN":
+        if client is None:
+            out.error = "Connect your Groww account (sidebar) to load market data."
+            return out
         try:
             full = _groww_candles(client, inst, iv, sessions)
             out.source = "Groww"
@@ -146,7 +149,8 @@ def fetch_symbol(inst: Instrument, label: str, sessions: int, client=None, marke
             except Exception:
                 pass  # fall back to candle-derived price below
         except Exception as exc:
-            note = f"Groww failed ({exc}); showing Yahoo"
+            out.error = f"Groww failed: {exc}"
+            return out
     try:
         if full is None:
             full = _yahoo_candles(inst, iv, MARKETS[market].tz)
