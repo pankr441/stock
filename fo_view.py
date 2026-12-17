@@ -346,7 +346,7 @@ def _summary(a: AlgoConfig) -> str:
         buy = (f"On a **BUY** it buys a **CALL**. Another **BUY** buys another call and does not sell the one already open. "
                f"A **SELL** sells the open calls and buys a **PUT**. Another **SELL** buys another put. "
                f"The next **BUY** sells those puts and buys a call. "
-               f"Only the **BUY** and **SELL** tags on {idx} are used. **BUY CE** and **BUY PE** are ignored. {size}{cap}{opens}.")
+               f"(**BUY**, **BUY CE**, **SELL**, **BUY PE**) on {idx}. {size}{cap}{opens}.")
     else:
         buy = "**Auto entry is off** - it will not open trades; you place them yourself."
     exits = []
@@ -471,7 +471,7 @@ def _setting_widgets(ctx, trader: AutoTrader) -> None:
 
     st.markdown("##### When it buys")
     st.toggle("Buy as soon as a tag appears", key="fo_on_auto_entry")
-    st.caption("On: a BUY tag buys a call, and a SELL tag buys a put, when that candle closes. BUY CE and BUY PE are ignored. Off: nothing is bought for you. You can still tap a price on the option chain.")
+    st.caption("On: BUY or BUY CE buys a call, and SELL or BUY PE buys a put, when that candle closes. Off: nothing is bought for you. You can still tap a price on the option chain.")
     st.toggle("Skip the expiry that ends today", key="fo_on_avoid_expiry_day")
     st.caption("On expiry day an option can lose value quickly even if NIFTY barely moves. On: use the next expiry. Off: use the nearest expiry, including today.")
     st.toggle("Also require the option chain to agree", key="fo_on_require_chain_confirm")

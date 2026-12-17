@@ -60,7 +60,7 @@ class Prices:
 
 
 def make_trader(algo=None, a=None):
-    prices, state = Prices(), {"a": a or with_buy()}
+    prices, state = Prices(), {"a": a or signal()}
     tr = AutoTrader(lambda: NOW, lambda cfg, now: True, sleep_fn=lambda s: None, state_file=None, event_file=None)
     tr.configure(algo or AlgoConfig(underlyings=("NIFTY 50",)), {"NIFTY 50": AppConfig()}, lambda label: state["a"],
                  lambda label, avoid: chain(), prices)
@@ -181,10 +181,8 @@ class PresetAndSummaryTests(unittest.TestCase):
         import fo_view
         from dataclasses import replace
         text = fo_view._summary(replace(AlgoConfig(), sl_pct=20.0, target_pct=0.0, cooldown_min_after_loss=12))
-        self.assertIn("BUY", text)
-        self.assertIn("SELL", text)
         self.assertIn("BUY CE", text)
-        self.assertIn("ignored", text)
+        self.assertIn("BUY PE", text)
         self.assertIn("-20%", text)
         self.assertIn("no fixed target", text)
         self.assertIn("12 min", text)
@@ -247,7 +245,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual([p.status for p in tr.positions.values()], ["OPEN"])
 
     def test_live_needs_arming_and_paper_can_trade_on_delayed_data(self):
-        tr, _, _ = make_trader(a=with_buy(signal(status="DELAYED")))
+        tr, _, _ = make_trader(a=signal(status="DELAYED"))
         tr.mode = "LIVE"
         with self.assertRaises(RuntimeError):
             tr.broker
@@ -259,11 +257,13 @@ class EngineTests(unittest.TestCase):
         tr.tick()
         self.assertEqual(tr.day.trades, 1)
 
-    def test_buy_ce_and_buy_pe_do_not_open_a_trade(self):
-        for action in ("CE", "PE"):
-            tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",)), a=signal(action=action))
-            tr.tick()
-            self.assertEqual(tr.positions, {})
+    def test_any_ce_or_pe_buys_and_no_trade_does_nothing(self):
+        tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",)), a=signal(score=1.0))
+        tr.tick()
+        self.assertEqual(len(tr.positions), 1)
+        tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",)), a=signal(action="NO TRADE"))
+        tr.tick()
+        self.assertEqual(tr.positions, {})
 
     def test_strat_sell_buys_a_put_and_strat_buy_buys_a_call(self):
         self.assertEqual(strat_cross(0, 20), "CE")        # first strategy, before the move is over

@@ -245,7 +245,7 @@ class AutoTrader:
                 continue
             a = feeds.get(p.underlying)
             hit = self._strat_hit(a) if a is not None else None
-            action = hit[0] if hit else ""
+            action = hit[0] if hit else (a.decision.action if a is not None else "")
             stale = p.opened_at[:10] != now.date().isoformat()
             why = "Position carried over from a previous day" if stale else exit_reason(
                 p, ltp, a.price if a is not None else None, action, now, self.cfg)
@@ -335,19 +335,28 @@ class AutoTrader:
             a = feeds.get(label)
             if a is None:
                 continue
+            hits = []
             strat = self._strat_hit(a)
-            if not strat:
-                self.checks[label] = "No BUY or SELL"
-                continue
-            side, sig, score, ago = strat
-            plan = self._strat_plan(side, a)
-            if plan is None:
-                self.checks[label] = "BUY or SELL has no price levels"
-                continue
-            if self._ready_for(label, side) == "stuck":
-                continue
-            self._buy_option(now, label, a, side, score, ago, sig, plan, "BUY" if side == "CE" else "SELL",
-                             flip=label in self._flip_labels)
+            if strat:
+                side, sig, score, ago = strat
+                plan = self._strat_plan(side, a)
+                if plan is None:
+                    self.checks[label] = "Strategy signal has no price levels"
+                else:
+                    hits.append((side, score, ago, sig, plan, "BUY" if side == "CE" else "SELL"))
+            dec = a.decision
+            if dec.action in ("CE", "PE") and dec.plan is not None:
+                sig_time = str(dec.signal_time) if dec.signal_time is not None else ""
+                hits.append((dec.action, dec.score, dec.bars_ago, sig_time, dec.plan, "BUY CE" if dec.action == "CE" else "BUY PE"))
+            elif dec.action in ("CE", "PE") and not hits:
+                self.checks[label] = "Signal has no trade plan"
+            if not hits and dec.action not in ("CE", "PE"):
+                self.checks[label] = "No BUY, SELL, BUY CE, or BUY PE"
+            for action, score, ago, sig, plan, name in hits:
+                if self._ready_for(label, action) == "stuck":
+                    break
+                if self._buy_option(now, label, a, action, score, ago, sig, plan, name, flip=label in self._flip_labels):
+                    break
 
     def _ready_for(self, label: str, new_side: str) -> str:
         """'go' to buy. Another signal on the same side keeps the open trade and buys again. The opposite side is sold first."""
