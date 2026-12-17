@@ -66,6 +66,12 @@ def run_study(d: pd.DataFrame, cfg: PatternConfig, horizon: int = 3, train_frac:
 
     rows = []
     for name, (side, _, _) in PATTERNS.items():
+        if side not in ("bull", "bear"):
+            rows.append({"Pattern": name, "Direction": "Indecision", "Seen": int(pats[name].sum()),
+                         "Hit %": None, "Baseline %": None, "Edge (pts)": None, "Avg move %": None,
+                         "Train n": None, "Train edge": None, "Test n": None, "Test hit %": None, "Test edge": None,
+                         "Verdict": "No trade"})
+            continue
         sign = 1.0 if side == "bull" else -1.0
         direction = sign * fv
         flag = pats[name].to_numpy()
@@ -82,6 +88,6 @@ def run_study(d: pd.DataFrame, cfg: PatternConfig, horizon: int = 3, train_frac:
                      "Avg move %": a["avg"], "Train n": tr["n"], "Train edge": (tr["hit"] - tr["base"]) * 100,
                      "Test n": te["n"], "Test hit %": te["hit"] * 100, "Test edge": (te["hit"] - te["base"]) * 100, "Verdict": verdict})
     table = pd.DataFrame(rows)
-    order = {"Validated": 0, "No edge": 1, "Too few examples": 2}
+    order = {"Validated": 0, "No edge": 1, "Too few examples": 2, "No trade": 3}
     table = table.assign(_o=table["Verdict"].map(order)).sort_values(["_o", "Seen"], ascending=[True, False]).drop(columns="_o")
     return Study(table.reset_index(drop=True), int(valid.sum()), horizon, d.index[cut] if len(d) else pd.NaT, (d.index[0], d.index[-1]))

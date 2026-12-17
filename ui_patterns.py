@@ -50,9 +50,9 @@ def render_pattern_study(cfg: AppConfig, pref: str, interval: str, client) -> No
     @st.fragment
     def body():
         st.markdown("##### Candlestick pattern study")
-        st.caption("Do candlestick patterns actually predict price on this instrument? Each of the 38 patterns is measured on the first 60% of the "
+        st.caption("Do candlestick patterns actually predict price on this instrument? Each directional pattern is measured on the first 60% of the "
                    "history, then re-checked on the unseen last 40%. A hit is the price moving the way the pattern claims within the next few candles, "
-                   "compared with how often that happens after any candle.")
+                   "compared with how often that happens after any candle. Doji and spinning tops are indecision, so they are shown and not scored.")
         c = st.columns([2.2, 1.2, 1.1], vertical_alignment="bottom")
         source = c[0].selectbox("History used", _SOURCES, key="sg_pat_src")
         horizon = c[1].selectbox("Judge by the next", [1, 3, 5], index=1, format_func=lambda n: f"{n} candle{'s' if n > 1 else ''}", key="sg_pat_h")
@@ -86,7 +86,7 @@ def render_pattern_study(cfg: AppConfig, pref: str, interval: str, client) -> No
             return
         s = res["study"]
         t = s.table
-        tested = int((t["Verdict"] != "Too few examples").sum())
+        tested = int((~t["Verdict"].isin(["Too few examples", "No trade"])).sum())
         render_metric_row([("Patterns checked", f"{len(t)}", f"{tested} with enough examples", ""),
                            ("Validated", f"{len(s.validated)}", "edge in both train and unseen test periods", "up" if s.validated else "flat"),
                            ("Expected by luck alone", f"≈ {s.expected_false_positives}", "patterns that pass by chance", "flat"),

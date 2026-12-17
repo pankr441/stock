@@ -91,7 +91,7 @@ def cue_symbols(market: str, extra: bool = False) -> list[str]:
 
 
 def candle_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Candle shape (body / wick share of the day's range) and how many of the 38 patterns fired. Causal: row t uses days <= t."""
+    """Candle shape (body / wick share of the day's range) and how strongly the directional patterns fired. Causal: row t uses days <= t."""
     o, h, l, c = df["Open"], df["High"], df["Low"], df["Close"]
     rng = (h - l).replace(0, np.nan)
     f = pd.DataFrame(index=df.index)

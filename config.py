@@ -67,7 +67,8 @@ class SRConfig:
 
 
 def _default_weights() -> dict:
-    return {"vwap": 15, "ema": 20, "rsi": 10, "macd": 10, "pattern": 15, "breakout": 15, "volume": 15}
+    # Spec: candle 25, trend/EMA 20, volume 15, S/R 15, RSI+MACD 10 together. Option chain stays options_weight.
+    return {"vwap": 0, "ema": 20, "rsi": 5, "macd": 5, "pattern": 25, "breakout": 15, "volume": 15}
 
 
 @dataclass(frozen=True)

@@ -10,15 +10,17 @@ from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
+import streamlit.components.v1 as components
 
-from candlestick_patterns import PATTERNS, active_patterns
+from candlestick_patterns import pattern_catalog
+from chart_patterns import CHART_PATTERNS, picture as chart_picture
 from config import AppConfig
 from risk_management import TradePlan
 from signal_engine import STRAT_TAG_SCORE
 
 _ASSETS = Path(__file__).parent / "assets"
 _TAG_FILE = Path(__file__).parent / "data" / "strat_tags.json"
-UP, DOWN = "#22c55e", "#ef4444"
+UP, DOWN, FLAT = "#22c55e", "#ef4444", "#94a3b8"
 CALL, PUT = "#00b386", "#eb5b3c"          # same colours as the call and put cards, so one side is one colour
 EMA_COLORS = ["#f5b942", "#38bdf8", "#a78bfa", "#8d6e63"]
 MAX_BARS = 450
@@ -104,10 +106,67 @@ def _points(index: pd.DatetimeIndex, values: pd.Series, nd: int = 4) -> list[lis
     return [[t, round(float(v), nd)] for t, v, k in zip(_secs(index), values.to_numpy(), ok) if k]
 
 
+def chart_show(prefix: str, ema_periods, *, expander: bool = True) -> dict:
+    """One checkbox per thing drawn on the chart. All start on; untick to hide that one."""
+    def body() -> dict:
+        layers = [f"EMA {p}" for p in ema_periods] + [
+            "VWAP", "Volume", "RSI", "Candle patterns", "Support / resistance", "Trade plan", "Buy arrows", "BUY / SELL", "Last price"]
+        show: dict = {}
+        cols = st.columns(5)
+        for i, name in enumerate(layers):
+            key = f"{prefix}_on_{name}"
+            if key not in st.session_state:
+                st.session_state[key] = True
+            show[name] = cols[i % 5].checkbox(name, key=key)
+        return show
+
+    if not expander:
+        return body()
+    with st.expander("Show on chart"):
+        return body()
+
+
+def apply_chart_show(payload: dict, show: dict | None) -> dict:
+    """Drop whatever the user unticked. `show` None leaves the chart unchanged."""
+    if not show:
+        payload["show_sig"] = ""
+        return payload
+    def on(name: str) -> bool:
+        return bool(show.get(name, True))
+
+    payload["lines"] = [ln for ln in payload["lines"] if on(ln["name"])]
+    if not on("Volume"):
+        payload["has_volume"] = False
+        payload["volume"] = []
+    if not on("RSI"):
+        payload["has_rsi"] = False
+        payload["rsi"] = []
+    if not on("Buy arrows"):
+        payload["markers"] = []
+    if not on("Last price"):
+        payload["last_price"] = None
+    if not on("Candle patterns"):
+        payload["labels"] = [lb for lb in payload["labels"] if lb.get("kind") != "pat"]
+    if not on("BUY / SELL"):
+        payload["labels"] = [lb for lb in payload["labels"] if lb.get("kind") != "strat"]
+    for inf in payload["info"].values():
+        if "pat" in inf and not on("Candle patterns"):
+            inf.pop("pat")
+        if "strat" in inf and not on("BUY / SELL"):
+            inf.pop("strat")
+        if "sig" in inf and not on("Buy arrows"):
+            inf.pop("sig")
+    payload["levels"] = [lv for lv in payload["levels"]
+                         if not (lv.get("title") in ("R", "S") and not on("Support / resistance"))
+                         and not (lv.get("title") in ("Entry", "SL", "T1", "T2") and not on("Trade plan"))]
+    payload["show_sig"] = ",".join(k for k, v in show.items() if not v)
+    return payload
+
+
 def tv_payload(d: pd.DataFrame, extra: pd.DataFrame | None, cfg: AppConfig, interval_min: int, levels=None, plan: TradePlan | None = None,
                plan_time=None, price: float | None = None, prev_close: float | None = None, view_bars: int = 120,
                height: int = 700, minutes: pd.DataFrame | None = None, marker_df: pd.DataFrame | None = None, readout_min: int = 1,
-               quote_url: str = "", index_symbol: str = "") -> dict:
+               quote_url: str = "", index_symbol: str = "", show: dict | None = None) -> dict:
     v = d.iloc[-MAX_BARS:]
     ohlc = v[["Open", "High", "Low", "Close"]]
     if extra is not None and len(extra):
@@ -143,13 +202,16 @@ def tv_payload(d: pd.DataFrame, extra: pd.DataFrame | None, cfg: AppConfig, inte
     # Candle info for the hover readout, plus text labels for the chart (laid out without overlap by the chart code).
     info: dict[int, dict] = {}
     labels: list[dict] = []
-    pat_names = ([(n, direction == "bull") for n, (direction, _, _) in PATTERNS.items() if n in active_patterns(cfg.patterns) and f"p_{n}" in src]
-                 if marker_df is None else [])
-    for name, bull in pat_names:
-        hit = src[src[f"p_{name}"].fillna(False).astype(bool)]
-        for t in _secs(hit.index):
-            info.setdefault(t, {}).setdefault("pat", []).append([name, bull])
-            labels.append(dict(t=t, side="dn" if bull else "up", text=name, color=UP if bull else DOWN, kind="pat"))
+    if marker_df is None:
+        for name, (direction, _, text) in pattern_catalog().items():
+            col = f"p_{name}"
+            if col not in src:
+                continue
+            hit = src[src[col].fillna(False).astype(bool)]
+            color = UP if direction == "bull" else DOWN if direction == "bear" else FLAT
+            for t in _secs(hit.index):
+                info.setdefault(t, {}).setdefault("pat", []).append([name, direction, text])
+                labels.append(dict(t=t, side="dn" if direction == "bull" else "up", text=name, color=color, kind="pat", tip=text))
     for row_t, r in (zip(_secs(sg.index), sg.itertuples()) if marker_df is None else []):
         info.setdefault(row_t, {})["sig"] = [r.signal, round(float(r.sig_score), 0), round(float(r.sig_entry), 2), round(float(r.sig_stop), 2),
                                              round(float(r.sig_t1), 2), round(float(r.sig_t2), 2)]
@@ -197,7 +259,7 @@ def tv_payload(d: pd.DataFrame, extra: pd.DataFrame | None, cfg: AppConfig, inte
     vol = []
     if has_vol:
         vol = [[t, float(x), bool(c >= o)] for t, x, o, c in zip(_secs(v.index), v["Volume"].fillna(0), v["Open"], v["Close"])]
-    return dict(
+    payload = dict(
         sig=f"{cfg.data.market}|{cfg.data.name}|{interval_min}|{has_vol}|{len(lines)}|{readout_min}",
         title=f"{cfg.data.name} · {interval_min if interval_min < 60 else interval_min // 60}{'m' if interval_min < 60 else 'h'} · {cfg.data.tz_label}",
         height=height, view_bars=int(view_bars), bars_per_day=int(session_min // interval_min), interval_min=int(interval_min), minutes=min_rows,
@@ -211,7 +273,160 @@ def tv_payload(d: pd.DataFrame, extra: pd.DataFrame | None, cfg: AppConfig, inte
         session_close_min=int(cfg.data.session_close[0] * 60 + cfg.data.session_close[1]),
         tz_offset=int(datetime.now(ZoneInfo(cfg.data.tz)).utcoffset().total_seconds()),
     )
+    apply_chart_show(payload, show)
+    payload["range_key"] = f"{cfg.data.market}|{cfg.data.name}|{interval_min}|{readout_min}"
+    payload["sig"] = f"{payload['range_key']}|{int(payload['has_volume'])}|{int(payload['has_rsi'])}|{payload.get('show_sig', '')}"
+    return payload
+
+
+def pattern_read(name: str) -> tuple[str, str, str, str]:
+    """(lean, what it is, what comes next, net prediction). Empty lean if the name is unknown."""
+    spec = pattern_catalog().get(name)
+    if spec is None:
+        return "", "", "", ""
+    direction, _, text = spec
+    what, _, nxt = text.partition(" Next: ")
+    what = what.removeprefix("What: ").strip()
+    nxt = nxt.strip()
+    lean = {"bull": "Bullish", "bear": "Bearish"}.get(direction, "Indecision")
+    if name in CHART_PATTERNS and direction == "bull":
+        net = "Buy a call. Price closed outside the shape. It can still fail."
+    elif name in CHART_PATTERNS:
+        net = "Buy a put. Price closed outside the shape. It can still fail."
+    elif direction == "bull":
+        net = "Buy a call, but only after the next candle closes the right way. It can still fail."
+    elif direction == "bear":
+        net = "Buy a put, but only after the next candle closes the right way. It can still fail."
+    else:
+        net = "Do not trade this shape. Wait until a later candle leaves it."
+    return lean, what, nxt, net
+
+
+# Each picture is a few candles: (open, high, low, close) on a 0–100 scale, 100 at the top.
+_C = tuple[float, float, float, float]
+_SHAPES: dict[str, tuple[_C, ...]] = {
+    "Hammer": ((68, 78, 8, 74),),
+    "Hanging Man": ((68, 78, 8, 74),),
+    "Inverted Hammer": ((22, 90, 16, 30),),
+    "Shooting Star": ((24, 92, 16, 32),),
+    "Dragonfly Doji": ((84, 88, 8, 84),),
+    "Gravestone Doji": ((16, 92, 12, 16),),
+    "Standard Doji": ((50, 76, 24, 50),),
+    "Long-Legged Doji": ((50, 94, 6, 50),),
+    "Spinning Top": ((44, 78, 22, 56),),
+    "Bullish Marubozu": ((14, 90, 12, 88),),
+    "Bearish Marubozu": ((88, 90, 12, 14),),
+    "Bullish Belt Hold": ((12, 88, 12, 84),),
+    "Bearish Belt Hold": ((88, 88, 14, 16),),
+    "Bullish Engulfing": ((62, 72, 40, 46), (40, 84, 32, 78)),
+    "Bearish Engulfing": ((36, 58, 30, 52), (58, 70, 18, 24)),
+    "Piercing Pattern": ((72, 82, 28, 36), (26, 70, 20, 58)),
+    "Dark Cloud Cover": ((28, 40, 20, 74), (80, 88, 36, 46)),
+    "Bullish Harami": ((78, 88, 18, 26), (40, 52, 34, 48)),
+    "Bearish Harami": ((22, 34, 16, 80), (46, 58, 40, 44)),
+    "Tweezer Bottom": ((64, 74, 18, 34), (28, 66, 18, 60)),
+    "Bearish Tweezer Top": ((32, 84, 28, 64), (70, 84, 36, 42)),
+    "Bullish Kicker": ((70, 80, 28, 34), (46, 92, 44, 86)),
+    "Bearish Kicker": ((30, 42, 22, 72), (22, 28, 8, 12)),
+    "Meeting Lines": ((76, 86, 18, 30), (16, 42, 10, 30)),
+    "Bullish Separating Lines": ((62, 72, 30, 38), (62, 86, 56, 80)),
+    "Morning Star": ((74, 84, 26, 34), (42, 50, 34, 44), (36, 82, 30, 76)),
+    "Evening Star": ((26, 38, 18, 72), (64, 74, 56, 66), (70, 78, 22, 28)),
+    "Three White Soldiers": ((20, 46, 16, 42), (38, 66, 34, 62), (56, 88, 52, 84)),
+    "Three Black Crows": ((80, 86, 54, 58), (60, 66, 34, 38), (40, 46, 14, 18)),
+    "Three Inside Up": ((76, 86, 22, 30), (40, 58, 34, 54), (48, 88, 44, 82)),
+    "Three Inside Down": ((24, 36, 16, 78), (46, 62, 40, 48), (52, 58, 14, 20)),
+    "Three Outside Up": ((58, 68, 34, 42), (36, 76, 30, 72), (64, 90, 58, 86)),
+    "Three Outside Down": ((40, 52, 32, 64), (68, 76, 24, 30), (36, 42, 12, 16)),
+    "Bullish Abandoned Baby": ((72, 82, 40, 46), (26, 34, 16, 26), (48, 86, 46, 80)),
+    "Bearish Abandoned Baby": ((28, 40, 18, 70), (74, 86, 68, 74), (52, 58, 14, 20)),
+    "Bearish Doji Star": ((28, 40, 18, 72), (78, 90, 66, 78)),
+    "Upside Gap Two Crows": ((26, 38, 16, 64), (72, 82, 58, 66), (78, 86, 50, 58)),
+    "Bullish Three-Line Strike": ((22, 42, 18, 38), (36, 58, 32, 54), (50, 74, 46, 70), (78, 84, 16, 20)),
+    "Bearish Three-Line Strike": ((78, 84, 58, 62), (64, 70, 42, 46), (50, 56, 26, 30), (22, 84, 16, 80)),
+    "Rising Three Methods": ((18, 72, 14, 68), (58, 66, 42, 48), (52, 60, 38, 44), (46, 54, 34, 40), (40, 90, 36, 86)),
+    "Falling Three Methods": ((82, 88, 30, 34), (46, 58, 40, 50), (50, 62, 44, 54), (54, 66, 48, 58), (62, 70, 12, 16)),
+    "Mat Hold": ((16, 62, 12, 58), (70, 78, 52, 56), (64, 72, 50, 54), (60, 68, 48, 52), (48, 90, 44, 86)),
+    "Bearish Mat Hold": ((84, 90, 36, 40), (48, 62, 32, 42), (44, 58, 30, 38), (40, 54, 28, 36), (52, 60, 12, 16)),
+    "Concealing Baby Swallow": ((78, 88, 40, 46), (62, 72, 24, 30), (36, 44, 16, 28), (48, 70, 12, 18)),
+    "Ladder Bottom": ((78, 88, 52, 56), (60, 68, 36, 40), (44, 52, 20, 24), (30, 36, 18, 26), (34, 82, 28, 76)),
+}
+
+
+def pattern_svg(name: str) -> str:
+    """A small picture of the pattern. Swing names draw the shape. Others draw candles."""
+    drawn = chart_picture(name)
+    if drawn:
+        return drawn
+    candles = _SHAPES.get(name) or ((40, 70, 24, 58),)
+    n = len(candles)
+    width, height, pad = 24 + n * 34, 150, 10
+    inner = height - 2 * pad
+    parts = [f'<svg xmlns="http://www.w3.org/2000/svg" width="100%" height="{height}" viewBox="0 0 {width} {height}">',
+             f'<rect width="{width}" height="{height}" fill="#151a24"/>']
+    gap = (width - 2 * pad) / n
+    body_w = min(18, gap * 0.55)
+    for i, (o, h, l, c) in enumerate(candles):
+        up = c >= o
+        color = "#22c55e" if up else "#ef4444"
+        cx = pad + gap * i + gap / 2
+
+        def y(px: float, inner: float = inner) -> float:
+            return pad + (100 - px) / 100 * inner
+
+        top, bot = y(max(o, c)), y(min(o, c))
+        if bot - top < 2:
+            top, bot = (top + bot) / 2 - 1, (top + bot) / 2 + 1
+        parts.append(f'<line x1="{cx:.1f}" y1="{y(h):.1f}" x2="{cx:.1f}" y2="{y(l):.1f}" stroke="{color}" stroke-width="2"/>')
+        parts.append(f'<rect x="{cx - body_w / 2:.1f}" y="{top:.1f}" width="{body_w:.1f}" height="{bot - top:.1f}" fill="{color}" rx="1"/>')
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def pattern_state_key(chart_key: str) -> str:
+    return f"_pat_{chart_key}"
+
+
+def render_pattern_info(name: str, picked: dict | None = None) -> None:
+    """Picture plus a short read. `picked` adds the candle time and the strategy count."""
+    lean, what, nxt, net = pattern_read(name)
+    if not lean:
+        st.caption("That pattern is not in the list.")
+        return
+    svg = pattern_svg(name)
+    components.html(
+        f'<body style="margin:0;background:#151a24;overflow:hidden">{svg}</body>',
+        height=150, scrolling=False)
+    when = ""
+    if picked and picked.get("name") == name and picked.get("t"):
+        when = datetime.fromtimestamp(int(picked["t"]), tz=ZoneInfo("UTC")).strftime("%d %b %H:%M")
+    shown = {"Bullish": "Up", "Bearish": "Down"}.get(lean, "Wait")
+    st.caption(shown + (f" · candle {when}" if when else ""))
+    if name in CHART_PATTERNS:
+        st.caption("Dashed lines are the shape. The coloured line is price. The dot is the break.")
+    else:
+        st.caption("A green candle closed up. A red candle closed down.")
+    st.markdown("**The shape**")
+    st.write(what)
+    st.markdown("**What you wait for**")
+    st.write(nxt)
+    st.markdown("**Call or put**")
+    st.write(net)
+    if not picked or picked.get("name") != name:
+        return
+    strat = picked.get("strat")
+    if isinstance(strat, (list, tuple)) and len(strat) >= 3:
+        nb, ns = int(strat[0]), int(strat[1])
+        side = "a call" if nb > ns else "a put" if ns > nb else "neither"
+        st.caption(f"On this candle, {nb} strategies say buy and {ns} say sell. That leans toward {side}.")
+    sig = picked.get("sig")
+    if isinstance(sig, (list, tuple)) and sig:
+        side = "a call" if sig[0] == "CE" else "a put"
+        st.caption(f"The full setup on this candle was buy {side}. Score {float(sig[1]):.0f}.")
 
 
 def render_tv_chart(payload: dict, key: str = "tv_live") -> None:
-    _renderer()(key=key, data=payload)
+    result = _renderer()(key=key, data=payload, on_pattern_change=lambda: None)
+    picked = getattr(result, "pattern", None) if result is not None else None
+    if isinstance(picked, dict) and picked.get("name") in pattern_catalog():
+        st.session_state[pattern_state_key(key)] = picked

@@ -144,13 +144,18 @@ function build(root, data) {
     const t0 = param && param.time ? param.time : (st.lastBar ? st.lastBar.time : null);
     const inf = t0 !== null && st.info ? st.info[t0] : null;
     if (inf) {
-      const box = el("div", "white-space:nowrap;font-size:11.5px");
+      const box = el("div", "font-size:11.5px;max-width:480px");
       if (inf.sig) {
         const [side, sc, e, sl, t1, t2] = inf.sig, c = side === "CE" ? CALL : PUT;
         box.append(el("span", `margin-right:12px;color:${c};font-weight:700`, `BUY ${side === "CE" ? "CALL" : "PUT"} score ${sc}`),
                    el("span", "margin-right:12px;color:var(--txt2)", `Entry ${price(e)} · SL ${price(sl)} · T1 ${price(t1)} · T2 ${price(t2)}`));
       }
-      for (const [name, bull] of inf.pat || []) box.append(el("span", `margin-right:10px;color:${bull ? UP : DN}`, `${bull ? "▲" : "▼"} ${name}`));
+      const word = { bull: ["▲", UP], bear: ["▼", DN], flat: ["●", "#94a3b8"] };
+      for (const row of inf.pat || []) {
+        const name = row[0], side = typeof row[1] === "string" ? row[1] : (row[1] ? "bull" : "bear");
+        const [mark, col] = word[side] || word.flat;
+        box.append(el("span", `margin-right:10px;color:${col}`, `${mark} ${name}`));
+      }
       if (inf.strat) {
         const [nb, ns, sc] = inf.strat;
         box.append(el("span", `margin-left:4px;color:${CALL};font-weight:600`, `${nb} BUY`),
@@ -172,11 +177,26 @@ function build(root, data) {
   };
   st.draw = draw;
   st.lastVal = [];
-  chart.subscribeCrosshairMove(draw);
+  st.patHits = [];
+  chart.subscribeCrosshairMove((param) => {
+    draw(param);
+    const p = param && param.point;
+    const onPat = p && st.patHits && st.patHits.some((h) => p.x >= h.l && p.x <= h.r && p.y >= h.t && p.y <= h.b);
+    area.style.cursor = onPat ? "pointer" : "";
+  });
+  chart.subscribeClick((param) => {
+    const p = param && param.point;
+    if (!p || !st.patHits || !st.setTriggerValue) return;
+    const hit = st.patHits.find((h) => p.x >= h.l && p.x <= h.r && p.y >= h.t && p.y <= h.b);
+    if (!hit) return;
+    const inf = (st.info && (st.info[hit.lb.t] || st.info[String(hit.lb.t)])) || {};
+    st.setTriggerValue("pattern", { name: hit.lb.text, t: hit.lb.t, strat: inf.strat || null, sig: inf.sig || null });
+  });
 
   const ts = chart.timeScale();
   const store = (window.__tvRange = window.__tvRange || {});
-  ts.subscribeVisibleLogicalRangeChange((r) => { if (r && st.n) store[st.sig] = { f: r.from - st.n, t: r.to - st.n }; });
+  const rangeId = () => (st.data && st.data.range_key) || st.sig;
+  ts.subscribeVisibleLogicalRangeChange((r) => { if (r && st.n) store[rangeId()] = { f: r.from - st.n, t: r.to - st.n }; });
 
   // Range shortcuts, like TradingView's bottom-left bar.
   const btn = (label, fn) => {
@@ -226,7 +246,7 @@ function armLabels(st) {
 // and the space around the BUY CE / BUY PE arrows is kept free, so nothing overlaps; a label that finds no free spot is left out.
 function drawLabels(st) {
   const d = st.data, over = st.over, ts = st.chart.timeScale();
-  if (!d || !d.labels || !d.labels.length || !st.barMap) { over.textContent = ""; return; }
+  if (!d || !d.labels || !d.labels.length || !st.barMap) { over.textContent = ""; st.patHits = []; return; }
   const W = st.area.clientWidth - 72;
   let H = st.area.clientHeight * 0.6;
   try { H = st.chart.paneSize(0).height; } catch (e) { /* older builds: keep the estimate */ }
@@ -247,6 +267,7 @@ function drawLabels(st) {
   // The chart has not laid out yet. Leave the tags that are already on screen.
   if (!items.length && waiting) return;
   over.textContent = "";
+  st.patHits = [];
   if (!items.length) return;
   const rank = (lb) => (lb.kind === "strat" ? 0 : 1);
   items.sort((a, b) => (a.x - b.x) || (rank(a.lb) - rank(b.lb)));
@@ -278,10 +299,12 @@ function drawLabels(st) {
     placed.push([l, top, r, top + LH - 2]);
     const strat = it.lb.kind === "strat";
     const col = it.lb.color;
-    over.append(el("div", `position:absolute;left:${l}px;top:${top}px;height:${LH - 2}px;line-height:${LH - 2}px;padding:0 5px;border-radius:3px;white-space:nowrap;` +
+    const chip = el("div", `position:absolute;left:${l}px;top:${top}px;height:${LH - 2}px;line-height:${LH - 2}px;padding:0 5px;border-radius:3px;white-space:nowrap;` +
       `font:${strat ? 700 : 600} 10.5px ${FONT};` +
       (strat ? `color:#fff;background:${col};`
-             : `color:${col};text-shadow:0 0 3px var(--bg),0 0 3px var(--bg);`), it.text));
+             : `color:${col};text-shadow:0 0 3px var(--bg),0 0 3px var(--bg);`), it.text);
+    if (!strat) st.patHits.push({ l, t: top, r, b: top + LH - 2, lb: it.lb });
+    over.append(chip);
   }
 }
 
@@ -344,7 +367,7 @@ function update(st, data, firstBuild) {
     });
   }
 
-  const store = (window.__tvRange = window.__tvRange || {}), saved = store[st.sig];
+  const store = (window.__tvRange = window.__tvRange || {}), saved = store[(data && data.range_key) || st.sig];
   if (firstBuild) {
     if (saved) ts.setVisibleLogicalRange({ from: st.n + saved.f, to: st.n + saved.t });
     else ts.setVisibleLogicalRange({ from: Math.max(0, st.n - data.view_bars), to: st.n + 6 });
@@ -357,7 +380,7 @@ function update(st, data, firstBuild) {
 }
 
 export default function (component) {
-  const { data, parentElement } = component;
+  const { data, parentElement, setTriggerValue } = component;
   let st = parentElement.__tv;
   if (st && (!st.host.isConnected || st.sig !== data.sig)) {
     st.watchOn = false;
@@ -368,8 +391,9 @@ export default function (component) {
   }
   const first = !st;
   if (first) st = parentElement.__tv = build(parentElement, data);
+  st.setTriggerValue = setTriggerValue;
   const last = (data.candles || [])[data.candles.length - 1] || [];
-  const dataSig = data.candles.length + "|" + last.join(",") + "|" + (data.markers || []).length + "|" + ((data.labels || []).length);
+  const dataSig = data.candles.length + "|" + last.join(",") + "|" + (data.markers || []).length + "|" + ((data.labels || []).length) + "|" + (data.show_sig || "");
   if (first || st.dataSig !== dataSig) {
     st.dataSig = dataSig;
     update(st, data, first);

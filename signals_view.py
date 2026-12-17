@@ -11,7 +11,7 @@ import streamlit as st
 
 import options_chain as oc
 from analysis import Analysis, analyze
-from backtesting import backtest_frame, new_paper_trade, trade_stats, update_paper_trades
+from backtesting import backtest_frame, new_paper_trade, resample_ohlc, split_report, trade_stats, update_paper_trades
 from candlestick_patterns import PATTERNS, active_patterns, pattern_events
 from config import (INTERVAL_MINUTES, AppConfig, CostConfig, IndicatorConfig, OptionsConfig,
                     PatternConfig, SignalConfig, SRConfig)
@@ -23,7 +23,7 @@ from mi_check import get_overview
 from mi_view import _cfg_from_state as _mi_settings
 from risk_management import daily_limit_check, estimate_premium, position_size
 from signal_charts import equity_chart, live_chart, oi_chart, signal_chart
-from tv_chart import render_tv_chart, tv_payload
+from tv_chart import chart_show, render_tv_chart, tv_payload
 from signal_engine import FACTOR_LABEL, FACTORS, generate_signals, prepare, strategy_signals
 from signal_explainer import GLOSSARY, explain
 from technical_indicators import indicator_summary
@@ -357,6 +357,7 @@ def _live_graph(cfg, pref, interval, view, store) -> None:
                                 help="One point per 5-minute bar, next to the 1-minute line. Hover a point for that bar's open, high, low and close.")
         st.caption("The chart updates in place (no page reload); zoom and pan are kept. Signals use completed candles only - "
                    "the live candle is for display.")
+        show = chart_show("sg_live", cfg.indicators.ema_periods, expander=False) if style == "TradingView style" else None
 
     @st.fragment(run_every=f"{speed}s" if speed else None)
     def body():
@@ -453,7 +454,7 @@ def _live_graph(cfg, pref, interval, view, store) -> None:
                 except Exception:
                     readout = None
             render_tv_chart(tv_payload(chart_a.d, chart_extra, cfg, chart_a.interval_min, a.levels, plan, dec.signal_time, price, prev_close,
-                                       view["bars"], height=700, minutes=readout, marker_df=a.d if chart_a is not a else None, readout_min=hover))
+                                       view["bars"], height=700, minutes=readout, marker_df=a.d if chart_a is not a else None, readout_min=hover, show=show))
         else:
             five = None
             if show_five:
@@ -872,8 +873,10 @@ def _backtest(cfg, pref, interval) -> None:
     @st.fragment
     def body():
         client = _client(cfg)
-        st.caption("Signals use completed candles only; entries fill at the NEXT candle's open. Option P&L is modelled from underlying "
-                   "points (delta + rough theta) because historical option prices are not available.")
+        st.caption("This runs the same rules as the algo. BUY buys a call. SELL buys a put. The opposite tag closes that side and buys the other. "
+                   "The same tag buys again, up to the open-trade cap, at the lots saved in Algo settings (2 lots and 10 trades until you change them). "
+                   "A new trade fills at the next candle's open. Open trades are closed at 15:15. Stops stay off unless you turn them on in Algo settings. "
+                   "Option P&L is estimated from index points, because old option prices are not stored.")
         c = st.columns([1, 1, 2])
         today = now_local(cfg.data).date()
         start = c[0].date_input("From", today - timedelta(days=14), max_value=today, key="sg_bt_start")
@@ -918,31 +921,62 @@ def _backtest(cfg, pref, interval) -> None:
         s = res.stats
         if s.get("Total trades", 0) == 0:
             st.warning(f"No trades in this range. {res.signals} signal(s) generated. Skipped: {res.skipped or 'none'}.")
-            return
-        c = st.columns(5)
-        c[0].metric("Total trades", s["Total trades"])
-        c[1].metric("Winning / Losing", f"{s['Winning trades']} / {s['Losing trades']}")
-        c[2].metric("Win rate", f"{s['Win rate %']}%")
-        c[3].metric("Net P&L", _money(s["Total net P&L"], cfg), delta=f"{s['Total net P&L'] / cfg.risk.capital * 100:+.2f}% of capital")
-        c[4].metric("Max drawdown", _money(s["Max drawdown"], cfg), delta=f"-{s['Max drawdown %']}%", delta_color="inverse")
-        c = st.columns(5)
-        c[0].metric("Average profit", _money(s["Average profit"], cfg))
-        c[1].metric("Average loss", _money(s["Average loss"], cfg))
-        c[2].metric("Profit factor", f"{s['Profit factor']}")
-        c[3].metric("Charges paid", _money(s["Total charges"], cfg))
-        c[4].metric("Expectancy / trade", _money(s["Expectancy / trade"], cfg))
-        plot(equity_chart(res.equity, cfg.risk.capital, cfg.data.currency), key="sg_eq")
-        if res.skipped:
-            st.caption("Skipped signals: " + ", ".join(f"{k} ({v})" for k, v in res.skipped.items()))
-        t = res.trades.copy()
-        t["day"] = pd.to_datetime(t["entry_time"]).dt.date
-        daily = t.groupby("day")["net_pnl"].agg(["count", "sum"]).rename(columns={"count": "Trades", "sum": "Net P&L"})
-        l, r = st.columns([2, 1])
-        l.dataframe(t.drop(columns=["day", "t1_hit"]), hide_index=True, width="stretch")
-        r.dataframe(daily, width="stretch")
-        st.download_button("Download trades (CSV)", t.to_csv(index=False).encode(), "backtest_trades.csv", "text/csv")
+        else:
+            _backtest_totals(cfg, res, s)
+        _backtest_splits(cfg, res, md.df, interval, start, end)
         st.caption("A single backtest on a short window is anecdotal. Treat results as a sanity check of the rules, not evidence of future profit.")
     body()
+
+
+def _backtest_totals(cfg, res, s) -> None:
+    c = st.columns(5)
+    c[0].metric("Total trades", s["Total trades"])
+    c[1].metric("Winning / Losing", f"{s['Winning trades']} / {s['Losing trades']}")
+    c[2].metric("Win rate", f"{s['Win rate %']}%")
+    c[3].metric("Net P&L", _money(s["Total net P&L"], cfg), delta=f"{s['Total net P&L'] / cfg.risk.capital * 100:+.2f}% of capital")
+    c[4].metric("Max drawdown", _money(s["Max drawdown"], cfg), delta=f"-{s['Max drawdown %']}%", delta_color="inverse")
+    c = st.columns(5)
+    c[0].metric("Average profit", _money(s["Average profit"], cfg))
+    c[1].metric("Average loss", _money(s["Average loss"], cfg))
+    c[2].metric("Profit factor", f"{s['Profit factor']}")
+    c[3].metric("Charges paid", _money(s["Total charges"], cfg))
+    c[4].metric("Expectancy / trade", _money(s["Expectancy / trade"], cfg))
+    plot(equity_chart(res.equity, cfg.risk.capital, cfg.data.currency), key="sg_eq")
+    if res.skipped:
+        st.caption("Skipped signals: " + ", ".join(f"{k} ({v})" for k, v in res.skipped.items()))
+    t = res.trades.copy()
+    t["day"] = pd.to_datetime(t["entry_time"]).dt.date
+    daily = t.groupby("day")["net_pnl"].agg(["count", "sum"]).rename(columns={"count": "Trades", "sum": "Net P&L"})
+    l, r = st.columns([2, 1])
+    l.dataframe(t.drop(columns=["day", "t1_hit"]), hide_index=True, width="stretch")
+    r.dataframe(daily, width="stretch")
+    st.download_button("Download trades (CSV)", t.to_csv(index=False).encode(), "backtest_trades.csv", "text/csv")
+
+
+_COARSER = {"1m": ("5m", "15m"), "3m": ("15m",), "5m": ("15m", "30m"), "15m": ("1h",), "30m": ("1h",)}
+
+
+def _backtest_splits(cfg, res, raw, interval, start, end) -> None:
+    """The run's own trades, plus the same candles packed into coarser bar sizes for the timeframe split."""
+    frames = [res.trades] if not res.trades.empty else []
+    for label in _COARSER.get(interval, ()):
+        try:
+            extra, _ = backtest_frame(resample_ohlc(raw, INTERVAL_MINUTES[label]), cfg, INTERVAL_MINUTES[label], start, end)
+        except Exception:
+            continue
+        if not extra.trades.empty:
+            frames.append(extra.trades)
+    trades = pd.concat(frames, ignore_index=True) if frames else res.trades
+    own = split_report(res.trades)
+    by_time = split_report(trades)["timeframe"]
+    st.markdown("**By pattern**")
+    st.dataframe(own["pattern"], hide_index=True, width="stretch")
+    a, b = st.columns(2)
+    a.markdown("**By timeframe**")
+    a.dataframe(by_time, hide_index=True, width="stretch")
+    b.markdown("**By market type**")
+    b.dataframe(own["market_type"], hide_index=True, width="stretch")
+    a.caption("Timeframe rows after the one you picked are the same candles packed into larger bars.")
 
 
 def _method(cfg) -> None:

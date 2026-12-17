@@ -3,7 +3,7 @@ import pandas as pd
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
 
-from candlestick_patterns import PATTERNS, active_patterns
+from candlestick_patterns import pattern_catalog
 from config import AppConfig
 from risk_management import TradePlan
 
@@ -60,21 +60,21 @@ def signal_chart(d: pd.DataFrame, cfg: AppConfig, interval_min: int, forming: pd
 
     if show_patterns:
         atr = v["atr"].fillna(v["High"] - v["Low"])
-        shown = active_patterns(cfg.patterns)
-        for name, (direction, _, text) in PATTERNS.items():
+        for name, (direction, _, text) in pattern_catalog().items():
             col = f"p_{name}"
-            if col not in v or name not in shown:
+            if col not in v:
                 continue
             m = v[col]
             if not m.any():
                 continue
             bull = direction == "bull"
+            colr = UP if bull else DOWN if direction == "bear" else "#94a3b8"
             y = (v["Low"][m] - 0.6 * atr[m]) if bull else (v["High"][m] + 0.6 * atr[m])
             fig.add_trace(go.Scatter(
                 x=v.index[m], y=y, mode="markers+text", name=name, text=[name] * int(m.sum()),
-                textposition="bottom center" if bull else "top center", textfont=dict(size=9, color=UP if bull else DOWN),
-                marker=dict(symbol="triangle-up" if bull else "triangle-down", size=9, color=UP if bull else DOWN),
-                hovertext=[f"<b>{name}</b> ({'bullish' if bull else 'bearish'})"] * int(m.sum()), hoverinfo="text",
+                textposition="bottom center" if bull else "top center", textfont=dict(size=9, color=colr),
+                marker=dict(symbol="triangle-up" if bull else "triangle-down" if direction == "bear" else "circle", size=9, color=colr),
+                hovertext=[f"<b>{name}</b><br>{text}"] * int(m.sum()), hoverinfo="text",
                 showlegend=False), 1, 1)
 
     if show_signals:

@@ -28,7 +28,8 @@ from signal_engine import strat_cross
 from markets import MARKETS, Underlying, build_config
 import oci_view
 from options_chain import fetch_chain, list_expiries, moneyness
-from tv_chart import render_tv_chart, tv_payload
+from candlestick_patterns import pattern_catalog
+from tv_chart import chart_show, pattern_state_key, render_pattern_info, render_tv_chart, tv_payload
 from ui_kit import esc, kpi, md
 
 _D = AlgoConfig()
@@ -45,6 +46,7 @@ _INDEX = {
 _INDEX_ORDER = tuple(v[0] for v in _INDEX.values())
 
 _CSS = """<style>
+[data-testid="stCustomComponentV1"] iframe{border:none!important;border-radius:12px;background:#151a24}
 .st-key-fo_buy button{background:#00b386!important;border-color:#00b386!important;color:#fff!important;font-weight:700}
 .st-key-fo_sell button{background:#eb5b3c!important;border-color:#eb5b3c!important;color:#fff!important;font-weight:700}
 .st-key-fo_live button{background:#b91c1c!important;border-color:#b91c1c!important;color:#fff!important;font-weight:700}
@@ -325,9 +327,10 @@ def _chart_block(ctx, label: str, cfg, client, trader: AutoTrader, price_slot) -
                         f'<span id="fo-live-ch" data-prev="{a.prev_close or 0}" style="color:{tone}">{chg:+,.2f} ({pct:+.2f}%)</span></div>')
         dec = a.decision
         plan = dec.plan if status in ("LIVE", "QUIET") else None
+        show = chart_show(f"fo_{label}", cfg.indicators.ema_periods)
         render_tv_chart(tv_payload(a.d, extra, cfg, a.interval_min, a.levels, plan, dec.signal_time, price, a.prev_close,
                                    ctx.view["bars"], height=470, minutes=minutes, quote_url=quote_url,
-                                   index_symbol=cfg.data.groww_trading_symbol), key=f"fo_tv_{label}")
+                                   index_symbol=cfg.data.groww_trading_symbol, show=show), key=f"fo_tv_{label}")
         if detail:
             st.caption(detail)
         _signal_card(a, label, trader)
@@ -1175,11 +1178,43 @@ def _ticket(label: str, cfg, trader: AutoTrader, snap, strike: float, kind: str)
             (st.success if msg.startswith(("Bought", "Sold")) else st.warning)(msg)
 
 
+_INFO_TAB = "🕯 Candle info"
+
+
+def _open_clicked_pattern(label: str) -> None:
+    """A new click on the chart selects that pattern and switches to Candle info."""
+    clicked = st.session_state.get(pattern_state_key(f"fo_tv_{label}"))
+    if not isinstance(clicked, dict) or clicked.get("name") not in pattern_catalog():
+        return
+    sig = (clicked.get("name"), clicked.get("t"))
+    if sig == st.session_state.get("fo_candle_sig"):
+        return
+    st.session_state["fo_candle_sig"] = sig
+    st.session_state["fo_candle_pick"] = clicked["name"]
+    st.session_state["fo_side_tab"] = _INFO_TAB
+    st.session_state[f"fo_cinfo_{clicked['name']}"] = True
+
+
+def _candle_info(label: str) -> None:
+    """Pattern picture and the plain-language read. A click on the chart selects that pattern."""
+    clicked = st.session_state.get(pattern_state_key(f"fo_tv_{label}"))
+    names = list(pattern_catalog())
+    if st.session_state.get("fo_candle_pick") not in names:
+        st.session_state["fo_candle_pick"] = names[0]
+    choice = st.selectbox("Pattern", names, key="fo_candle_pick")
+    with st.expander(choice, expanded=True, key=f"fo_cinfo_{choice}"):
+        render_pattern_info(choice, clicked if isinstance(clicked, dict) else None)
+    st.caption("Click a name on the chart. This box opens on that pattern.")
+
+
 def _right_panel(ctx, label: str, cfg, client, trader: AutoTrader, data_broker: GrowwBroker) -> None:
     @st.fragment(key="fo_side")
     def body() -> None:
         with st.container(border=True):
-            tabs = st.tabs(["📈 Option chain", "💼 Positions", "🧾 Orders", "💰 Funds", "⚙️ Algo settings"])
+            _open_clicked_pattern(label)
+            tabs = st.tabs(
+                ["📈 Option chain", "💼 Positions", "🧾 Orders", "💰 Funds", "⚙️ Algo settings", _INFO_TAB],
+                key="fo_side_tab", default="📈 Option chain", on_change="rerun")
             with tabs[0]:
                 _chain_tab(ctx, label, cfg, client, trader)
             with tabs[1]:
@@ -1190,6 +1225,8 @@ def _right_panel(ctx, label: str, cfg, client, trader: AutoTrader, data_broker: 
                 _funds_tab(trader, data_broker, client)
             with tabs[4]:
                 _setting_widgets(ctx, trader)
+            with tabs[5]:
+                _candle_info(label)
     body()
 
 

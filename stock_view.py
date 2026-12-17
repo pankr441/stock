@@ -17,7 +17,7 @@ from groww_panel import groww_pin_ready, save_groww_pin, verify_groww_pin
 from live import fetch_holdings
 from live_stream import feed_status, get_hub, tick_candles
 from markets import build_config, custom_underlying
-from tv_chart import render_tv_chart, tv_payload
+from tv_chart import chart_show, render_tv_chart, tv_payload
 from ui_kit import esc, kpi, md
 
 _CSS = """<style>
@@ -61,7 +61,7 @@ def _cfg(ctx, symbol: str):
     return replace(cfg, data=replace(cfg.data, name=symbol, use_futures_volume=False))
 
 
-def _chart(ctx, client, symbol: str) -> None:
+def _chart(ctx, client, symbol: str, show: dict) -> None:
     """Candle chart for this share. Refreshes on its own so the rest of the page stays put."""
     @st.fragment(run_every="5s")
     def body() -> None:
@@ -99,7 +99,7 @@ def _chart(ctx, client, symbol: str) -> None:
         plan = a.decision.plan if status in ("LIVE", "QUIET") else None
         render_tv_chart(tv_payload(
             a.d, extra, cfg, a.interval_min, a.levels, plan, a.decision.signal_time, price, a.prev_close,
-            ctx.view.get("bars", 150), height=470, minutes=minutes, quote_url=quote_url, index_symbol=symbol,
+            ctx.view.get("bars", 150), height=470, minutes=minutes, quote_url=quote_url, index_symbol=symbol, show=show,
         ), key=f"stk_tv_{symbol}")
         if detail:
             st.caption(detail)
@@ -226,7 +226,8 @@ def render(ctx) -> None:
     if "stk_sym" not in st.session_state or st.session_state["stk_sym"] not in names:
         st.session_state["stk_sym"] = "RELIANCE" if "RELIANCE" in names else names[0]
     symbol = st.selectbox("Stock", names, key="stk_sym")
-    _chart(ctx, client, symbol)
+    show = chart_show(f"stk_{symbol}", _cfg(ctx, symbol).indicators.ema_periods)
+    _chart(ctx, client, symbol, show)
     ltp = st.session_state.get("stk_px")
     left, right = st.columns([1, 1.15], gap="small")
     with left:

@@ -10,7 +10,8 @@ from dataclasses import dataclass, field
 import numpy as np
 import pandas as pd
 
-from candlestick_patterns import active_patterns, detect_patterns, pattern_strength
+from candlestick_patterns import active_patterns, confirmed_flags, detect_patterns, pattern_strength
+from chart_patterns import CHART_PATTERNS, detect_chart_patterns
 from config import AppConfig
 from context_filters import context_veto
 from risk_management import TradePlan, build_trade_plan
@@ -65,7 +66,10 @@ def prepare(raw: pd.DataFrame, cfg: AppConfig) -> pd.DataFrame:
     d = compute_indicators(raw, cfg.indicators)
     has_vol = d.attrs.get("has_volume", False)
     pats = detect_patterns(d, d["atr"], cfg.patterns)
-    d = d.join(pattern_strength(pats, active_patterns(cfg.patterns))).join(pats.add_prefix("p_"))
+    charts = detect_chart_patterns(d)
+    scored = confirmed_flags(d, pats).join(charts)
+    d = d.join(pattern_strength(scored, active_patterns(cfg.patterns) + list(CHART_PATTERNS)))
+    d = d.join(pats.add_prefix("p_")).join(charts.add_prefix("p_"))
     d = d.join(analyze_sr(d, d["atr"], cfg.sr))
     if cfg.signal.strategy_weight > 0:
         d = d.join(_strategy_columns(raw, cfg, d.index))
@@ -187,7 +191,7 @@ def score_bars(d: pd.DataFrame, cfg: AppConfig, interval_min: int) -> pd.DataFra
     """Add score/confirmation/signal columns for every bar."""
     s = cfg.signal
     fr = _factor_fractions(d, cfg)
-    avail = [f for f in FACTORS if f in fr["bull"]]
+    avail = [f for f in FACTORS if f in fr["bull"] and s.weights.get(f, 0) > 0]
     total_w = sum(s.weights[f] for f in avail) or 1
     # The option-chain factor exists only on bars where live chain data was recorded; other bars are scored on the technical factors alone.
     has_opt = s.options_weight > 0 and "opt_bull" in d.columns and d["opt_bull"].notna().any()
