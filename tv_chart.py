@@ -11,6 +11,7 @@ import streamlit as st
 from candlestick_patterns import PATTERNS, active_patterns
 from config import AppConfig
 from risk_management import TradePlan
+from signal_engine import STRAT_TAG_SCORE
 
 _ASSETS = Path(__file__).parent / "assets"
 UP, DOWN = "#22c55e", "#ef4444"
@@ -42,7 +43,8 @@ def _points(index: pd.DatetimeIndex, values: pd.Series, nd: int = 4) -> list[lis
 
 def tv_payload(d: pd.DataFrame, extra: pd.DataFrame | None, cfg: AppConfig, interval_min: int, levels=None, plan: TradePlan | None = None,
                plan_time=None, price: float | None = None, prev_close: float | None = None, view_bars: int = 120,
-               height: int = 700, minutes: pd.DataFrame | None = None, marker_df: pd.DataFrame | None = None,                readout_min: int = 1) -> dict:
+               height: int = 700, minutes: pd.DataFrame | None = None, marker_df: pd.DataFrame | None = None, readout_min: int = 1,
+               quote_url: str = "", index_symbol: str = "") -> dict:
     v = d.iloc[-MAX_BARS:]
     ohlc = v[["Open", "High", "Low", "Close"]]
     if extra is not None and len(extra):
@@ -75,19 +77,40 @@ def tv_payload(d: pd.DataFrame, extra: pd.DataFrame | None, cfg: AppConfig, inte
         markers += [dict(t=t, pos=pos, color=col, shape=shape, text=f"BUY {label} {sc:.0f}") for t, sc in dict(zip(times, scores)).items()]
     markers.sort(key=lambda m: m["t"])
 
-    # Candle info for the hover readout: pattern names per candle and the plan of each signal (same details the Plotly chart shows on hover).
+    # Candle info for the hover readout, plus text labels for the chart (laid out without overlap by the chart code).
     info: dict[int, dict] = {}
+    labels: list[dict] = []
     pat_names = ([(n, direction == "bull") for n, (direction, _, _) in PATTERNS.items() if n in active_patterns(cfg.patterns) and f"p_{n}" in src]
                  if marker_df is None else [])
     for name, bull in pat_names:
         hit = src[src[f"p_{name}"].fillna(False).astype(bool)]
         for t in _secs(hit.index):
             info.setdefault(t, {}).setdefault("pat", []).append([name, bull])
-            markers.append(dict(t=t, pos="belowBar" if bull else "aboveBar", color=UP if bull else DOWN, shape="circle", text=name, small=True))
+            labels.append(dict(t=t, side="dn" if bull else "up", text=name, color=UP if bull else DOWN, kind="pat"))
     for row_t, r in (zip(_secs(sg.index), sg.itertuples()) if marker_df is None else []):
         info.setdefault(row_t, {})["sig"] = [r.signal, round(float(r.sig_score), 0), round(float(r.sig_entry), 2), round(float(r.sig_stop), 2),
                                              round(float(r.sig_t1), 2), round(float(r.sig_t2), 2)]
     markers.sort(key=lambda m: m["t"])
+
+    # Strategy consensus: a "STRAT BUY n" / "STRAT SELL n" tag where n strategies agree and the consensus first reaches +/- STRAT_TAG_SCORE.
+    # The counts also show on hover.
+    if marker_df is None and "strat_score" in src:
+        sc = src["strat_score"].fillna(0.0)
+        for side, hit, tag, color, where in (("buy", (sc >= STRAT_TAG_SCORE) & (sc.shift(1) < STRAT_TAG_SCORE), "STRAT BUY", UP, "dn"),
+                                             ("sell", (sc <= -STRAT_TAG_SCORE) & (sc.shift(1) > -STRAT_TAG_SCORE), "STRAT SELL", DOWN, "up")):
+            sel = src[hit.to_numpy()]
+            for t, n in zip(_secs(sel.index), sel[f"strat_{side}_n"]):
+                labels.append(dict(t=t, side=where, text=f"{tag} {int(n)}", color=color, kind="strat"))
+        has = src[(src["strat_buy_n"] > 0) | (src["strat_sell_n"] > 0)]
+        for t, b, s_, sc_ in zip(_secs(has.index), has["strat_buy_n"], has["strat_sell_n"], has["strat_score"]):
+            info.setdefault(t, {})["strat"] = [int(b), int(s_), round(float(sc_), 0)]
+    markers.sort(key=lambda m: m["t"])
+
+    # The newest BUY CE / BUY PE arrow is flagged so the chart can make it blink (pattern markers never start with "BUY ").
+    for m in reversed(markers):
+        if m["text"].startswith("BUY "):
+            m["latest"] = True
+            break
 
     out_levels = []
     if levels:
@@ -115,7 +138,8 @@ def tv_payload(d: pd.DataFrame, extra: pd.DataFrame | None, cfg: AppConfig, inte
         candles=[[t, round(o, 4), round(h, 4), round(l, 4), round(c, 4)] for t, (o, h, l, c) in zip(_secs(ohlc.index), ohlc.to_numpy(dtype=float))],
         volume=vol, has_volume=has_vol, lines=lines, has_rsi=True, rsi=_points(v.index, v["rsi"], 2),
         rsi_levels=[[cfg.signal.rsi_overbought, DOWN], [50, "#4b5365"], [cfg.signal.rsi_oversold, UP]],
-        markers=markers, info=info, levels=out_levels, last_price=float(last), last_color=UP if last >= ref else DOWN,
+        markers=markers, labels=labels, info=info, levels=out_levels, last_price=float(last), last_color=UP if last >= ref else DOWN,
+        quote_url=quote_url, index_symbol=index_symbol, prev_close=float(prev_close or 0),
     )
 
 

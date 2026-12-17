@@ -30,6 +30,7 @@ function build(root, data) {
   const P = pal();
   const host = el("div", `position:relative;width:100%;height:${data.height}px;background:var(--bg);border:1px solid var(--line);border-radius:10px;overflow:hidden;font-family:${FONT}`);
   const area = el("div", `position:absolute;left:0;top:0;right:0;bottom:30px`);
+  const over = el("div", "position:absolute;left:0;top:0;right:0;bottom:0;pointer-events:none;overflow:hidden;z-index:3");   // pattern / strategy name labels
   const tag = el("div", `position:absolute;bottom:3px;display:none;z-index:6;pointer-events:none;background:#000;color:#fff;font:600 12px ${FONT};padding:3px 8px;border-radius:3px;white-space:nowrap`);
   area.appendChild(tag);
   const legend = el("div", "position:absolute;left:10px;top:8px;z-index:5;pointer-events:none;  font-size:12.5px;line-height:1.55;color:var(--txt2);text-shadow:0 0 4px var(--bg),0 0 4px var(--bg)");
@@ -54,6 +55,7 @@ function build(root, data) {
     handleScroll: { mouseWheel: true, pressedMouseMove: true, horzTouchDrag: true, vertTouchDrag: false },
     handleScale: { mouseWheel: true, pinch: true, axisPressedMouseMove: true, axisDoubleClickReset: true },
   });
+  area.appendChild(over);
 
   const candle = chart.addSeries(L.CandlestickSeries, {
     upColor: UP, downColor: DN, borderUpColor: UP, borderDownColor: DN, wickUpColor: UP, wickDownColor: DN,
@@ -81,7 +83,7 @@ function build(root, data) {
     ps.forEach((p, i) => { if (i > 0) p.setHeight(i === ps.length - 1 && rsi ? 110 : 80); });
   } catch (e) { /* older builds keep equal panes */ }
 
-  const st = { host, chart, candle, lines, vol, rsi, legend, n: 0, lastBar: null, price: [], marks: L.createSeriesMarkers(candle, []),
+  const st = { host, chart, candle, lines, vol, rsi, legend, over, n: 0, lastBar: null, price: [], marks: L.createSeriesMarkers(candle, []),
                sig: data.sig, data, hover: null, minMap: new Map(), area, tag };
 
   // Follow the app's light / dark theme (theme_sync.js flips <html data-theme>); also covers the chart being built before the first reading.
@@ -148,6 +150,10 @@ function build(root, data) {
                    el("span", "margin-right:12px;color:var(--txt2)", `Entry ${price(e)} · SL ${price(sl)} · T1 ${price(t1)} · T2 ${price(t2)}`));
       }
       for (const [name, bull] of inf.pat || []) box.append(el("span", `margin-right:10px;color:${bull ? UP : DN}`, `${bull ? "▲" : "▼"} ${name}`));
+      if (inf.strat) {
+        const [nb, ns, sc] = inf.strat;
+        box.append(el("span", `margin-left:4px;color:${sc > 0 ? UP : sc < 0 ? DN : "var(--txt2)"};font-weight:600`, `Strategies: ${nb} BUY · ${ns} SELL (consensus ${sc > 0 ? "+" : ""}${sc})`));
+      }
       legend.append(box);
     }
     // Time label on the axis showing the exact minute (the built-in label can only show the candle's start).
@@ -183,7 +189,88 @@ function build(root, data) {
   btn("Live", () => ts.scrollToRealTime());
   foot.append(el("div", "flex:1"));
   foot.append(el("span", "font-size:11px;color:var(--dim)", "Wheel = zoom · drag = pan · drag a price/time axis to stretch · double-click an axis to reset"));
+
+  // Name labels are re-laid-out whenever the view moves (pan / zoom / axis stretch), which has no single event, so watch for a change each frame.
+  let lastSig = "";
+  const watch = () => {
+    if (!host.isConnected) return;
+    const r = ts.getVisibleLogicalRange(), b = st.lastBar;
+    const sig = [r && r.from, r && r.to, area.clientWidth, area.clientHeight, b && candle.priceToCoordinate(b.high), b && candle.priceToCoordinate(b.low),
+                 st.n, st.data.labels ? st.data.labels.length : 0].join("|");
+    if (sig !== lastSig) { lastSig = sig; drawLabels(st); }
+    requestAnimationFrame(watch);
+  };
+  requestAnimationFrame(watch);
   return st;
+}
+
+// Candlestick-pattern names and strategy BUY / SELL tags drawn next to their candle. Each takes the first free spot above / below the candle,
+// and the space around the BUY CE / BUY PE arrows is kept free, so nothing overlaps; a label that finds no free spot is left out.
+function drawLabels(st) {
+  const d = st.data, over = st.over, ts = st.chart.timeScale();
+  over.textContent = "";
+  if (!d.labels || !d.labels.length || !st.barMap) return;
+  const W = st.area.clientWidth - 72;
+  let H = st.area.clientHeight * 0.6;
+  try { H = st.chart.paneSize(0).height; } catch (e) { /* older builds: keep the estimate */ }
+  const LH = 15, ROWS = 7;
+  const items = [];
+  for (const lb of d.labels) {
+    const x = ts.timeToCoordinate(lb.t), bar = st.barMap.get(lb.t);
+    if (x === null || x === undefined || !bar || x < -30 || x > W + 30) continue;
+    const y = st.candle.priceToCoordinate(lb.side === "up" ? bar[1] : bar[2]);
+    if (y === null || y === undefined) continue;
+    const text = lb.kind === "pat" ? `● ${lb.text}` : lb.text;
+    items.push({ lb, x, y, text, w: measureText(text, lb.kind === "strat") + 14 });
+  }
+  items.sort((a, b) => (a.x - b.x) || (a.lb.kind < b.lb.kind ? -1 : 1));
+  const placed = [];                                          // rectangles already taken: [left, top, right, bottom]
+  const lg = st.legend;                                       // keep the OHLC / indicator header readable
+  if (lg && lg.offsetWidth) placed.push([0, 0, lg.offsetLeft + lg.offsetWidth + 8, lg.offsetTop + lg.offsetHeight + 4]);
+  const taken = (l, t, r, b) => placed.some(([pl, pt, pr, pb]) => l - 3 < pr && r + 3 > pl && t - 1 < pb && b + 1 > pt);
+  for (const m of d.markers) {                                // keep the BUY arrows (and their text) clear
+    if (!m.text.startsWith("BUY ")) continue;
+    const x = ts.timeToCoordinate(m.t), bar = st.barMap.get(m.t);
+    if (x === null || x === undefined || !bar) continue;
+    if (m.pos === "aboveBar") {
+      const y = st.candle.priceToCoordinate(bar[1]);
+      if (y !== null && y !== undefined) placed.push([x - 46, y - 64, x + 46, y]);
+    } else {
+      const y = st.candle.priceToCoordinate(bar[2]);
+      if (y !== null && y !== undefined) placed.push([x - 46, y, x + 46, y + 64]);
+    }
+  }
+  for (const it of items) {
+    const l = it.x - it.w / 2, r = it.x + it.w / 2, up = it.lb.side === "up";
+    let top = null;
+    for (let k = 0; k < ROWS; k++) {
+      const t = up ? it.y - 10 - (k + 1) * LH : it.y + 8 + k * LH;
+      if (t < 0 || t > H - LH) break;
+      if (!taken(l, t, r, t + LH - 2)) { top = t; break; }
+    }
+    if (top === null) continue;                               // no free space: leave this label out rather than overlap
+    placed.push([l, top, r, top + LH - 2]);
+    const strat = it.lb.kind === "strat";
+    over.append(el("div", `position:absolute;left:${l}px;top:${top}px;height:${LH - 2}px;line-height:${LH - 2}px;padding:0 5px;border-radius:3px;white-space:nowrap;` +
+      `font:${strat ? 700 : 600} 10.5px ${FONT};color:${it.lb.color};` +
+      (strat ? `background:${it.lb.color === UP ? "rgba(34,197,94,.16)" : "rgba(239,68,68,.16)"};border:1px solid ${it.lb.color}55;`
+             : "text-shadow:0 0 3px var(--bg),0 0 3px var(--bg);"), it.text));
+  }
+}
+
+const measureCtx = document.createElement("canvas").getContext("2d");
+function measureText(text, bold) {
+  measureCtx.font = `${bold ? 700 : 600} 10.5px ${FONT}`;
+  return measureCtx.measureText(text).width;
+}
+
+function paintMarkers(st, on) {
+  const ms = [];
+  for (const m of st.data.markers) {
+    if (m.latest && !on) continue;                           // the blinking arrow is hidden on the "off" beat
+    ms.push({ time: m.t, position: m.pos, color: m.color, shape: m.shape, text: m.text, size: m.latest ? 2 : m.small ? 0.6 : 1.2 });
+  }
+  st.marks.setMarkers(ms);
 }
 
 function update(st, data, firstBuild) {
@@ -194,6 +281,7 @@ function update(st, data, firstBuild) {
 
   const bars = data.candles.map(([t, o, h, l, c]) => ({ time: t, open: o, high: h, low: l, close: c }));
   st.candle.setData(bars);
+  st.barMap = new Map(bars.map((b) => [b.time, [b.open, b.high, b.low, b.close]]));
   st.n = bars.length;
   st.lastBar = bars[bars.length - 1] || null;
   st.minMap = new Map((data.minutes || []).map(([t, o, h, l, c]) => [t, [o, h, l, c]]));
@@ -204,21 +292,29 @@ function update(st, data, firstBuild) {
     s.setData(pts.map(([t, v]) => ({ time: t, value: v })));
     return pts.length ? pts[pts.length - 1][1] : null;
   });
-  st.marks.setMarkers(data.markers.map((m) => ({
-    time: m.t, position: m.pos, color: m.color, shape: m.shape, text: m.text, size: m.small ? 0.6 : 1.2,
-  })));
+  paintMarkers(st, true);
+  if (st.blink) { clearInterval(st.blink); st.blink = null; }
+  if (data.markers.some((m) => m.latest)) {                 // newest BUY CE / BUY PE arrow blinks so it stands out
+    let on = true;
+    st.blink = setInterval(() => {
+      if (!st.host.isConnected) { clearInterval(st.blink); st.blink = null; return; }
+      on = !on;
+      paintMarkers(st, on);
+    }, 600);
+  }
   st.info = data.info || {};
 
   st.price.forEach((pl) => st.candle.removePriceLine(pl));
+  if (st.liveLine) { try { st.candle.removePriceLine(st.liveLine); } catch (e) { /* already gone */ } st.liveLine = null; }
   st.price = data.levels.map((lv) => st.candle.createPriceLine({
     price: lv.price, color: lv.color, lineWidth: lv.width || 1, lineStyle: lv.style, axisLabelVisible: !!lv.axis, title: lv.title || "",
     axisLabelColor: lv.color, axisLabelTextColor: "#ffffff",
   }));
   if (data.last_price != null) {
-    st.price.push(st.candle.createPriceLine({
+    st.liveLine = st.candle.createPriceLine({
       price: data.last_price, color: data.last_color, lineWidth: 1, lineStyle: L.LineStyle.Dotted, axisLabelVisible: true, title: "",
       axisLabelColor: data.last_color, axisLabelTextColor: "#ffffff",
-    }));
+    });
   }
 
   const store = (window.__tvRange = window.__tvRange || {}), saved = store[st.sig];
@@ -242,5 +338,47 @@ export default function (component) {
   }
   const first = !st;
   if (first) st = parentElement.__tv = build(parentElement, data);
-  update(st, data, first);
+  const last = (data.candles || [])[data.candles.length - 1] || [];
+  const dataSig = data.candles.length + "|" + last.join(",") + "|" + (data.markers || []).length;
+  if (first || st.dataSig !== dataSig) {
+    st.dataSig = dataSig;
+    update(st, data, first);
+  } else {
+    st.data = data;
+  }
+  if (!st.quoteTimer) {
+    st.quoteTimer = setInterval(() => {
+      if (!st.host.isConnected) { clearInterval(st.quoteTimer); st.quoteTimer = null; return; }
+      const url = st.data && st.data.quote_url;
+      const sym = st.data && st.data.index_symbol;
+      if (!url || !sym) return;
+      fetch(url).then((r) => r.json()).then((q) => { if (q[sym]) nudge(st, q[sym]); }).catch(() => {});
+    }, 1000);
+  }
+}
+
+// Move the last candle and the dotted price line with each quote, so the chart ticks between Streamlit refreshes.
+function nudge(st, px) {
+  paintPrice(px, st.data && st.data.prev_close);
+  const bar = st.lastBar;
+  if (!bar || !st.candle) return;
+  const high = Math.max(bar.high, px), low = Math.min(bar.low, px);
+  const next = { time: bar.time, open: bar.open, high, low, close: px };
+  try { st.candle.update(next); } catch (e) { return; }
+  st.lastBar = next;
+  if (st.barMap) st.barMap.set(bar.time, [bar.open, high, low, px]);
+  const col = px >= ((st.data && st.data.prev_close) || bar.open) ? UP : DN;
+  if (st.liveLine) { try { st.liveLine.applyOptions({ price: px, color: col, axisLabelColor: col }); } catch (e) { /* line replaced */ } }
+  if (st.draw) st.draw(null);
+}
+
+function paintPrice(px, prev) {
+  const el = document.getElementById("fo-live-px");
+  if (el) el.textContent = px.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  const ch = document.getElementById("fo-live-ch");
+  if (!ch || !prev) return;
+  const d = px - prev, pct = d / prev * 100;
+  ch.textContent = (d >= 0 ? "+" : "") + d.toLocaleString("en-IN", { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    + " (" + (pct >= 0 ? "+" : "") + pct.toFixed(2) + "%)";
+  ch.style.color = d >= 0 ? UP : DN;
 }

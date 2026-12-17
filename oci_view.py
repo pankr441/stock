@@ -571,7 +571,7 @@ def _body(svc: OciService, cfg: OciConfig, app_cfg: AppConfig, res: Result | Non
         _ml(svc, cfg, app_cfg)
 
 
-def render(ctx) -> None:
+def render(ctx, auto_refresh: bool = True) -> None:
     md(_CSS)
     if ctx.market_key != "IN":
         st.info("Option Chain Intelligence is built for NIFTY 50 options. Switch the market in the sidebar to India.")
@@ -593,9 +593,11 @@ def render(ctx) -> None:
         c[1].info("Not connected to Groww: the chain comes from NSE's public site (delayed). Analysis works, but signals and recording need live data - "
                   "connect Groww in the sidebar.")
 
-    @st.fragment(run_every=cfg.data.refresh_seconds)
     def live() -> None:
         # the auto-paper switch lives inside this fragment, so read it fresh: a fragment rerun does not rebuild `cfg`
         live_cfg = replace(cfg, auto_paper=bool(st.session_state.get("oci_auto_paper", False)))
         _body(svc, live_cfg, app_cfg, svc.step(live_cfg))
-    live()
+    if auto_refresh:
+        st.fragment(run_every=cfg.data.refresh_seconds)(live)()
+    else:
+        live()

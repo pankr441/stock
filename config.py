@@ -96,6 +96,25 @@ class SignalConfig:
     reversal_strict: bool = True      # washout only, plus a hammer/engulfing candle and (if volume exists) a volume spike
     reversal_volume_mult: float = 1.5 # volume spike (x average) needed within the last 3 bars in strict mode
     chase_penalty: float = 0.85       # score multiplier when buying above upper BB / selling below lower BB
+    block_opposite_pattern: bool = True   # no CE with a recent bearish pattern, no PE with a recent bullish one (e.g. hammer at the low)
+    opposite_pattern_bars: int = 2        # how many bars back (incl. the signal bar) an opposing pattern vetoes the signal
+    chop_filter: bool = True              # skip tangled / flat EMAs where trend votes whipsaw
+    chop_ema_atr: float = 0.35            # EMA spread (highest - lowest EMA) below this many ATR = chop
+    # Candle-only session-context vetoes (see context_filters.py). They only block signals.
+    or_filter: bool = True                # no PE above / CE below the opening range after it has formed
+    or_minutes: int = 15
+    prev_day_filter: bool = False         # off: cost P&L in a 3-month NIFTY 5m backtest
+    gap_filter: bool = True               # no trade against an unfilled opening gap in the first gap_minutes
+    gap_pct: float = 0.3
+    gap_minutes: int = 60
+    structure_filter: bool = True         # no CE in lower-highs/lower-lows, no PE in higher-highs/higher-lows (intraday pivots)
+    structure_pivot: int = 3
+    lull_filter: bool = False             # off: cost P&L in the same backtest. India only: in the mid-day lull take breakout signals only
+    lull_start: tuple = (11, 30)
+    lull_end: tuple = (13, 30)
+    strategy_weight: float = 10.0         # weight of the 18-strategy consensus factor (strategies/ package); 0 = off
+    confirm_candle: bool = True           # signal candle must close in the trade's direction (no PE on a green bounce candle, no CE on a red dip candle)
+    strategy_veto_score: float = 0.0      # block a signal when the 18-strategy consensus leans the other way by this much (0 = off; it lowered backtest profit)
 
 
 @dataclass(frozen=True)

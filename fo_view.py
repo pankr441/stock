@@ -2,12 +2,14 @@
 
 Right panel: option chain with an order ticket, positions with live P&L, orders, funds.
 Left: chart, what the algorithm sees right now, algorithm controls (Paper / Live, start / stop, risk limits) and the activity log.
-Real orders are only possible after switching to Live and typing the arming phrase; the default is Paper (simulated).
+Real orders are only possible after switching to Live and entering the 4-digit Groww PIN; the default is Paper (simulated).
 """
+import json
 import re
 import time
 from dataclasses import fields, replace
 from datetime import date
+from pathlib import Path
 
 import pandas as pd
 import streamlit as st
@@ -17,22 +19,36 @@ import fo_contracts
 from config import INTERVAL_MINUTES, DataConfig
 from data_provider import cached_recent, client_token, market_open, now_local
 from live_stream import feed_status, get_hub, tick_candles
-from fo_algo import HARD_MAX_LOTS, LIVE_PHRASE, AlgoConfig
+from quote_board import QuoteBoard
+from fo_algo import HARD_MAX_LOTS, AlgoConfig
 from fo_broker import GrowwBroker
+from groww_panel import groww_pin_ready, save_groww_pin, verify_groww_pin
 from fo_engine import AutoTrader, make_analysis_fn, make_chain_fn
-from markets import MARKETS, build_config
+from signal_engine import strat_cross
+from markets import MARKETS, Underlying, build_config
 import oci_view
 from options_chain import fetch_chain, list_expiries, moneyness
 from tv_chart import render_tv_chart, tv_payload
-from ui_kit import esc, kpi, md, pill
+from ui_kit import esc, kpi, md
 
-LABELS = ("NIFTY 50",)
 _D = AlgoConfig()
+# Groww underlying symbol -> (dropdown label, Yahoo symbol, strike step). Stocks use the symbol itself.
+_INDEX = {
+    "NIFTY": ("NIFTY 50", "^NSEI", 50.0),
+    "BANKNIFTY": ("BANK NIFTY", "^NSEBANK", 100.0),
+    "FINNIFTY": ("FIN NIFTY", "NIFTY_FIN_SERVICE.NS", 50.0),
+    "MIDCPNIFTY": ("MIDCAP NIFTY", "NIFTY_MID_SELECT.NS", 25.0),
+    "NIFTYNXT50": ("NIFTY NEXT 50", "NIFTY_NEXT_50.NS", 50.0),
+    "SENSEX": ("SENSEX", "^BSESN", 100.0),
+    "BANKEX": ("BANKEX", "^BSEBANK", 100.0),
+}
+_INDEX_ORDER = tuple(v[0] for v in _INDEX.values())
 
 _CSS = """<style>
 .st-key-fo_buy button{background:#00b386!important;border-color:#00b386!important;color:#fff!important;font-weight:700}
 .st-key-fo_sell button{background:#eb5b3c!important;border-color:#eb5b3c!important;color:#fff!important;font-weight:700}
 .st-key-fo_live button{background:#b91c1c!important;border-color:#b91c1c!important;color:#fff!important;font-weight:700}
+[class*="st-key-fo_x_"] button,[class*="st-key-fo_exit_all_"] button{background:#eb5b3c!important;border-color:#eb5b3c!important;color:#fff!important;font-weight:700;min-height:2.4rem!important}
 .fo-sig{border:1px solid var(--line);border-radius:12px;padding:14px 16px;background:var(--panel2)}
 .fo-sig.up{border-color:#00b386;background:rgba(0,179,134,.08)}.fo-sig.dn{border-color:#eb5b3c;background:rgba(235,91,60,.08)}
 .fo-sig .h{font-size:1.25rem;font-weight:800}.fo-sig .m{color:var(--mut);font-size:.84rem;margin-top:4px;line-height:1.5}
@@ -48,7 +64,78 @@ _CSS = """<style>
 .fo-status .er{color:var(--dn);font-size:.8rem;margin-top:6px}.fo-status .wn{color:var(--warn);font-size:.8rem;margin-top:6px}
 .fo-sum{border:1px solid var(--line);border-radius:12px;padding:6px 16px;background:var(--panel);font-size:.88rem;line-height:1.6;color:var(--txt2)}
 .fo-sum p{margin:.55rem 0}.fo-sum b{color:var(--txt)}
+.gc{font-size:12.5px;color:var(--txt);font-variant-numeric:tabular-nums}
+.gc-top{display:flex;justify-content:space-between;align-items:baseline;gap:8px;margin:2px 0 8px;color:var(--mut);font-size:.78rem}
+.gc-top b{color:var(--txt);font-size:1.02rem}
+.gc-bar{position:absolute;top:7px;bottom:7px;border-radius:3px;opacity:.45;pointer-events:none}
+.gc-oi.ce .gc-bar{left:4px;background:#00b386}.gc-oi.pe .gc-bar{right:4px;background:#eb5b3c}
+.gc-oi>span:last-child{position:relative}
+.gc-na{color:var(--dim);text-align:center}
+.gc-oi{position:relative;min-height:28px;display:flex;align-items:center;font-size:.72rem;color:var(--txt2)}
+.gc-oi.ce{justify-content:flex-end;padding-right:4px}.gc-oi.pe{justify-content:flex-start;padding-left:4px}
+.gc-oi.itm,.gc-k.itm{background:rgba(148,163,184,.2)}
+.gc-k{font-weight:800;text-align:center;min-height:28px;display:flex;flex-direction:column;align-items:center;justify-content:center;background:color-mix(in srgb, var(--txt) 5%, transparent);border-radius:4px}
+.gc-k em{font-style:normal;font-size:.58rem;letter-spacing:.05em;font-weight:800;color:#d97706}
+.gc-k.atm{background:rgba(245,185,66,.2)}
+.gc-lab{font-size:.72rem;letter-spacing:.08em;font-weight:800}
+.gc-lab.ce{color:#00b386}.gc-lab.pe{color:#eb5b3c;text-align:right}
+.gc-col{color:var(--mut);font-size:.68rem;font-weight:600;text-align:center}
+.gc-spotline{position:relative;text-align:center;padding:7px 0}
+.gc-spotline::before{content:"";position:absolute;left:10px;right:10px;top:50%;border-top:1px solid #3b82f6}
+.gc-spotline span{position:relative;z-index:1;display:inline-block;background:#3b82f6;color:#fff;border-radius:999px;padding:1px 8px;font-size:.68rem;font-weight:800}
+.st-key-fo_chain_board [data-testid="stVerticalBlock"]{gap:0.12rem !important}
+.st-key-fo_chain_board [data-testid="stColumn"]{min-width:0 !important}
+.st-key-fo_chain_board .stButton>button{background:transparent !important;border:1px solid transparent !important;box-shadow:none !important;min-height:0 !important;min-width:0 !important;height:auto !important;padding:2px 0 !important;font-weight:800 !important;font-size:12.5px !important;line-height:1.15 !important;white-space:pre-line !important;color:var(--txt) !important}
+.st-key-fo_chain_board [class*="st-key-foup_"] button,.st-key-fo_chain_board [class*="st-key-foonup_"] button,.st-key-fo_chain_board [class*="st-key-foup_"] button:hover,.st-key-fo_chain_board [class*="st-key-foonup_"] button:hover{color:#00b386 !important}
+.st-key-fo_chain_board [class*="st-key-fodn_"] button,.st-key-fo_chain_board [class*="st-key-foondn_"] button,.st-key-fo_chain_board [class*="st-key-fodn_"] button:hover,.st-key-fo_chain_board [class*="st-key-foondn_"] button:hover{color:#eb5b3c !important}
+.st-key-fo_chain_board [class*="st-key-foon"] button{outline:1.5px solid #3b82f6 !important;background:rgba(59,130,246,.14) !important;border-radius:6px !important}
+.gc-pick{border-radius:10px;padding:8px 12px;margin:0 0 8px;background:var(--panel2);border:1px solid var(--line)}
+.gc-pick.up{border-color:#00b386}.gc-pick.dn{border-color:#eb5b3c}
+.gc-pick b{display:block;font-size:1rem}.gc-pick span{color:var(--mut);font-size:.8rem}
+.gc-row{display:grid;grid-template-columns:1.15fr 1.05fr .8fr 1.05fr 1.15fr;gap:2px;align-items:center;margin:1px 0}
+.gc-px{display:flex;flex-direction:column;align-items:center;justify-content:center;width:100%;background:transparent;border:1px solid transparent;border-radius:6px;font-weight:800;font-size:12.5px;line-height:1.15;color:var(--txt);cursor:pointer;padding:2px 0;font-variant-numeric:tabular-nums}
+.gc-px small{font-size:.62rem;font-weight:700}
+.gc-px.up,.gc-px.up small{color:#00b386}.gc-px.dn,.gc-px.dn small{color:#eb5b3c}
+.gc-px.on{outline:1.5px solid #3b82f6;background:rgba(59,130,246,.14)}
+.gc-px.tickup{background:rgba(0,179,134,.28)}.gc-px.tickdn{background:rgba(235,91,60,.28)}
+.fo-px{font-size:1.45rem;font-weight:700;margin:0;line-height:2.4rem}
+.st-key-fo_head{margin:.85rem 0 .35rem}
+.st-key-fo_head [data-testid="stVerticalBlock"]{gap:0 !important}
+.st-key-fo_board [data-testid="stVerticalBlock"]{gap:.35rem !important}
+.st-key-fo_board [data-testid="stHorizontalBlock"]{align-items:flex-start !important}
+.fo-px span{font-size:1rem;font-weight:600}
+.gp-sum{border:1px solid var(--line);border-radius:12px;padding:12px 14px;background:var(--panel);margin:0 0 10px}
+.gp-sum .l{font-size:.72rem;color:var(--mut);font-weight:700;letter-spacing:.04em;text-transform:uppercase}
+.gp-sum .v{font-size:1.55rem;font-weight:800;font-variant-numeric:tabular-nums;margin-top:2px}
+.gp-sum .v.up{color:#00b386}.gp-sum .v.dn{color:#eb5b3c}.gp-sum .v.flat{color:var(--txt)}
+.gp-sum .s{font-size:.78rem;color:var(--mut);margin-top:2px}
+.gp-card{border:1px solid var(--line);border-radius:12px;padding:10px 12px;background:var(--panel);margin:0 0 8px}
+.gp-card .top{display:flex;justify-content:space-between;align-items:flex-start;gap:8px}
+.gp-card .sym{font-weight:800;font-size:.92rem;line-height:1.25;word-break:break-word}
+.gp-card .meta{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-top:4px;font-size:.74rem;color:var(--mut)}
+.gp-badge{display:inline-block;padding:1px 7px;border-radius:4px;font-size:.68rem;font-weight:800;letter-spacing:.04em}
+.gp-badge.buy{background:rgba(0,179,134,.14);color:#00b386}.gp-badge.sell{background:rgba(235,91,60,.14);color:#eb5b3c}
+.gp-card .px{display:flex;justify-content:space-between;gap:10px;margin-top:8px;font-variant-numeric:tabular-nums}
+.gp-card .px .avg{font-size:.8rem;color:var(--txt2);line-height:1.45}
+.gp-card .px .avg b{color:var(--txt);font-weight:700}
+.gp-card .pnl{text-align:right;font-weight:800;font-size:1.02rem;line-height:1.2}
+.gp-card .pnl.up{color:#00b386}.gp-card .pnl.dn{color:#eb5b3c}.gp-card .pnl.flat{color:var(--txt)}
+.gp-card .pnl small{display:block;font-size:.72rem;font-weight:700;opacity:.9}
+.gp-card .sl{margin-top:6px;font-size:.72rem;color:var(--mut)}
+.gp-card .sl b{color:var(--txt2);font-weight:700}
+.gp-st{display:inline-block;padding:1px 7px;border-radius:4px;font-size:.68rem;font-weight:800;letter-spacing:.03em}
+.gp-st.ok{background:rgba(0,179,134,.14);color:#00b386}
+.gp-st.open{background:rgba(59,130,246,.14);color:#3b82f6}
+.gp-st.bad{background:rgba(235,91,60,.14);color:#eb5b3c}
+.gp-st.mut{background:color-mix(in srgb, var(--txt) 8%, transparent);color:var(--mut)}
+[class*="st-key-fo_oc_"] button{background:transparent!important;border:1px solid #eb5b3c!important;color:#eb5b3c!important;font-weight:700;min-height:2.2rem!important}
+[data-testid="stStatusWidget"]{display:none}
 </style>"""
+
+
+@st.cache_resource
+def get_board() -> QuoteBoard:
+    return QuoteBoard()
 
 
 @st.cache_resource
@@ -67,8 +154,49 @@ def _chain(token: str, label: str, expiry: str, _cfg, _client=None):
     return fetch_chain(_client, _cfg, date.fromisoformat(expiry))
 
 
+def _fallback_rows() -> list[tuple[str, str, int]]:
+    return [(u.groww_trading_symbol or "", u.groww_exchange, int(u.lot_size or 0))
+            for u in MARKETS["IN"].underlyings if u.groww_trading_symbol]
+
+
+def _fo_underlyings(rows: list[tuple[str, str, int]]) -> list:
+    """Index names first, then every other F&O stock, as chart/algo choices."""
+    by_sym = {sym: (exch, lot) for sym, exch, lot in rows}
+    out = []
+    used = set()
+    for sym, (label, yahoo, step) in _INDEX.items():
+        if sym not in by_sym:
+            continue
+        exch, lot = by_sym[sym]
+        out.append(Underlying(label, yahoo, label, strike_step=step, groww_symbol=f"{exch}-{sym}",
+                              groww_trading_symbol=sym, groww_exchange=exch, lot_size=lot or None, premium_pct=0.5))
+        used.add(sym)
+    for sym in sorted(by_sym):
+        if sym in used:
+            continue
+        exch, lot = by_sym[sym]
+        if exch != "NSE":
+            continue
+        out.append(Underlying(sym, f"{sym}.NS", sym, strike_step=1.0, groww_symbol=f"NSE-{sym}",
+                              groww_trading_symbol=sym, lot_size=lot or 1, premium_pct=2.5))
+    return out
+
+
+def _catalog() -> list:
+    rows = fo_contracts.fno_names() or _fallback_rows()
+    names = _fo_underlyings(rows)
+    return names or list(MARKETS["IN"].underlyings)
+
+
+def _choice_labels() -> list[str]:
+    return [u.label for u in _catalog()]
+
+
 def _underlying(label: str):
-    return next(u for u in MARKETS["IN"].underlyings if u.label == label)
+    for u in _catalog():
+        if u.label == label:
+            return u
+    raise KeyError(label)
 
 
 def _cfg_for(ctx, label: str):
@@ -84,12 +212,13 @@ def _algo_cfg(ctx) -> AlgoConfig:
     ss = st.session_state
     names = {f.name for f in fields(AlgoConfig)} - {"underlyings", "interval", "no_entry_after", "square_off", "product", "pref", "poll_s"}
     vals = {n: ss.get(f"fo_{n}", getattr(_D, n)) for n in names}
-    return replace(_D, underlyings=LABELS, interval=ctx.interval, pref=ctx.pref, **vals)
+    chosen = [x for x in (ss.get("fo_underlyings") or ["NIFTY 50"]) if x in set(_choice_labels())]
+    return replace(_D, underlyings=tuple(chosen), interval=ctx.interval, pref=ctx.pref, **vals)
 
 
 def _chain_gate(label: str, direction: str) -> tuple[bool, str]:
     if label != "NIFTY 50":
-        return False, f"No option-chain signal for {label}"
+        return True, "Option-chain check is used for NIFTY 50"
     return oci_view.get_service().confirms(direction)
 
 
@@ -102,25 +231,39 @@ def _tone(x: float) -> str:
 
 
 # ============================================================================= left: chart, signal, algorithm
+def _strat_line(a) -> str:
+    """The chart's STRAT BUY / STRAT SELL tag on the latest completed candle, if it just appeared."""
+    d = getattr(a, "d", None)
+    if d is None or "strat_score" not in getattr(d, "columns", []) or len(d) < 2:
+        return ""
+    side = strat_cross(float(d["strat_score"].iloc[-2]), float(d["strat_score"].iloc[-1]))
+    if side == "CE":
+        return "STRAT BUY on this candle: the algo buys a call.<br>"
+    if side == "PE":
+        return "STRAT SELL on this candle: the algo buys a put.<br>"
+    return ""
+
+
 def _signal_card(a, label: str, trader: AutoTrader) -> None:
     dec, p = a.decision, a.decision.plan
     snap = trader.snapshot()
     why = snap["checks"].get(label) or snap["checks"].get("*") or ""
+    strat = _strat_line(a)
     if p:
         up = p.direction == "CE"
         word = "CALL" if up else "PUT"
         md(f'<div class="fo-sig {"up" if up else "dn"}"><div class="h">{"▲" if up else "▼"} BUY {word} signal · score {dec.score:.0f}/100</div>'
            f'<div class="m">Index entry {p.entry:,.2f} · stop-loss {p.stop:,.2f} · target 1 {p.t1:,.2f} · target 2 {p.t2:,.2f}<br>'
            f'Signal candle {dec.signal_time:%H:%M} · {dec.bars_ago} candle(s) ago<br>'
+           f'{strat}'
            f'Algo: <b>{esc(why or "waiting for its next check")}</b></div></div>')
     else:
         md(f'<div class="fo-sig"><div class="h">● No trade signal</div><div class="m">Best setup {dec.score:.0f}/100 '
            f'({"bullish" if dec.bull_score >= dec.bear_score else "bearish"} lean). '
-           f'{esc(dec.blockers[0]) if dec.blockers else ""}<br>Algo: <b>{esc(why or "watching")}</b></div></div>')
+           f'{esc(dec.blockers[0]) if dec.blockers else ""}<br>{strat}Algo: <b>{esc(why or "watching")}</b></div></div>')
 
 
-def _chart_block(ctx, label: str, cfg, client, trader: AutoTrader) -> None:
-    @st.fragment(run_every=3)
+def _chart_block(ctx, label: str, cfg, client, trader: AutoTrader, price_slot) -> None:
     def body() -> None:
         try:
             bias = oci_view.get_service().option_bias(INTERVAL_MINUTES[ctx.interval]) if label == "NIFTY 50" else None
@@ -149,52 +292,31 @@ def _chart_block(ctx, label: str, cfg, client, trader: AutoTrader) -> None:
             minutes = None
         chg = price - a.prev_close
         pct = chg / a.prev_close * 100 if a.prev_close else 0.0
-        st.markdown(f"### {label} &nbsp; ₹{price:,.2f} &nbsp; <span style='color:{'#22c55e' if chg >= 0 else '#ef4444'};font-size:1rem'>"
-                    f"{chg:+,.2f} ({pct:+.2f}%)</span> &nbsp; {pill(status, 'up' if status == 'LIVE' else 'warn')}",
-                    unsafe_allow_html=True)
+        quote_url = ""
+        if use_groww:
+            quote_url = get_board().watch(client, cfg.data.groww_exchange, cfg.data.groww_trading_symbol)
+        tone = "#22c55e" if chg >= 0 else "#ef4444"
+        price_slot.html(f'<div class="fo-px">{esc(label)} &nbsp; ₹<span id="fo-live-px">{price:,.2f}</span> &nbsp; '
+                        f'<span id="fo-live-ch" data-prev="{a.prev_close or 0}" style="color:{tone}">{chg:+,.2f} ({pct:+.2f}%)</span></div>')
         dec = a.decision
         plan = dec.plan if status in ("LIVE", "QUIET") else None
         render_tv_chart(tv_payload(a.d, extra, cfg, a.interval_min, a.levels, plan, dec.signal_time, price, a.prev_close,
-                                   ctx.view["bars"], height=470, minutes=minutes), key=f"fo_tv_{label}")
+                                   ctx.view["bars"], height=470, minutes=minutes, quote_url=quote_url,
+                                   index_symbol=cfg.data.groww_trading_symbol), key=f"fo_tv_{label}")
         if detail:
             st.caption(detail)
         _signal_card(a, label, trader)
     body()
 
 
-PRESETS = {
-    "Careful": dict(min_score=75.0, lots=1, max_lots=1, sl_pct=20.0, target_pct=40.0, trail_activate_pct=15.0, trail_pct=10.0,
-                    max_trades_per_day=2, max_daily_loss=2000.0, cooldown_min_after_loss=20, use_trailing=True),
-    "Balanced": dict(min_score=_D.min_score, lots=_D.lots, max_lots=_D.max_lots, sl_pct=_D.sl_pct, target_pct=_D.target_pct,
-                     trail_activate_pct=_D.trail_activate_pct, trail_pct=_D.trail_pct, max_trades_per_day=_D.max_trades_per_day,
-                     max_daily_loss=_D.max_daily_loss, cooldown_min_after_loss=_D.cooldown_min_after_loss, use_trailing=_D.use_trailing),
-    "Active": dict(min_score=65.0, lots=1, max_lots=3, sl_pct=30.0, target_pct=75.0, trail_activate_pct=25.0, trail_pct=20.0,
-                   max_trades_per_day=6, max_daily_loss=5000.0, cooldown_min_after_loss=5, use_trailing=True),
-}
-PRESET_HINT = {"Careful": "fewer, higher-score trades, tighter stops, small daily loss limit",
-               "Balanced": "the recommended starting point",
-               "Active": "more trades, wider stops, bigger daily loss limit (more risk)"}
-
-
-def _apply_preset(name: str) -> None:
-    for k, v in PRESETS[name].items():
-        st.session_state[f"fo_{k}"] = v
-
-
-def _current_preset(a: AlgoConfig) -> str:
-    for name, vals in PRESETS.items():
-        if all(getattr(a, k) == v for k, v in vals.items()):
-            return name
-    return "Custom"
-
-
 def _summary(a: AlgoConfig) -> str:
     """The algorithm's rules in plain English, from the current settings."""
     if not a.underlyings:
-        return "**No index selected.** Pick at least one index under *When to buy* to let the algo trade."
-    idx = " and ".join(a.underlyings)
-    buy = (f"Buys a **CALL** when {idx} gives a bullish signal scoring at least **{a.min_score:.0f}/100**, and a **PUT** on a bearish one "
-           f"- **{a.lots} lot(s)** at a time (up to {a.max_lots}), at most **{a.max_open_positions}** open position(s)."
+        return "**No index selected.** Pick at least one index to let the algo trade."
+    idx = ", ".join(a.underlyings)
+    buy = (f"Buys a **CALL** the moment **STRAT BUY** or **BUY CE** appears on {idx}, "
+           f"and a **PUT** the moment **STRAT SELL** or **BUY PE** appears. "
+           f"**{a.lots} lot(s)** at a time (up to {a.max_lots}), at most **{a.max_open_positions}** open position(s)."
            if a.auto_entry else "**Auto entry is off** - it will not open trades; you place them yourself.")
     exits = []
     if a.auto_exit:
@@ -209,63 +331,120 @@ def _summary(a: AlgoConfig) -> str:
         out = "Exits: " + "; ".join(exits) + "."
     else:
         out = "**Auto exit is off** - you must close positions yourself."
-    limits = (f"For the day it stops after a loss of **₹{a.max_daily_loss:,.0f}** or **{a.max_trades_per_day}** trades, and rests "
-              f"**{a.cooldown_min_after_loss} min** after a losing trade. No new entries after {a.no_entry_after[0]}:{a.no_entry_after[1]:02d}.")
+    rest = f"Rests **{a.cooldown_min_after_loss} min** after a losing trade. " if a.cooldown_min_after_loss else ""
+    limits = f"{rest}No new entries after {a.no_entry_after[0]}:{a.no_entry_after[1]:02d}."
     return f"{buy}\n\n{out}\n\n{limits}"
 
 
+_SETTINGS_SKIP = {"underlyings", "interval", "no_entry_after", "square_off", "product", "pref", "poll_s"}
+
+
+def _settings_path() -> Path:
+    return Path(__file__).parent / "data" / "fo_settings.json"
+
+
+def _setting_names() -> list[str]:
+    return [f.name for f in fields(AlgoConfig) if f.name not in _SETTINGS_SKIP]
+
+
+def _load_settings() -> None:
+    """Put the last saved choices into the session once. A field the user has not touched keeps that value."""
+    if st.session_state.get("_fo_settings_loaded"):
+        return
+    saved = {}
+    try:
+        saved = json.loads(_settings_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    for name in _setting_names():
+        key = f"fo_{name}"
+        if key not in st.session_state:
+            st.session_state[key] = saved[key] if key in saved else getattr(_D, name)
+    if "fo_underlyings" not in st.session_state:
+        known = set(_choice_labels())
+        picked = [x for x in (saved.get("fo_underlyings") or ["NIFTY 50"]) if x in known]
+        st.session_state["fo_underlyings"] = picked or ["NIFTY 50"]
+    st.session_state["_fo_settings_loaded"] = True
+
+
+def _save_settings() -> None:
+    data = {f"fo_{name}": st.session_state[f"fo_{name}"] for name in _setting_names() if f"fo_{name}" in st.session_state}
+    if "fo_underlyings" in st.session_state:
+        data["fo_underlyings"] = list(st.session_state["fo_underlyings"])
+    path = _settings_path()
+    path.parent.mkdir(exist_ok=True)
+    text = json.dumps(data)
+    try:
+        if path.exists() and path.read_text(encoding="utf-8") == text:
+            return
+        path.write_text(text, encoding="utf-8")
+    except OSError:
+        pass
+
+
 def _setting_widgets(ctx, trader: AutoTrader) -> None:
+    _load_settings()
     algo = _algo_cfg(ctx)
-    lots_info = {u: _cfg_for(ctx, u).risk.lot_size for u in LABELS}
-
-    st.markdown("##### What the algo will do")
+    lot = _cfg_for(ctx, "NIFTY 50").risk.lot_size
+    stop_at = 100 * (1 - algo.sl_pct / 100)
+    goal = 100 * (1 + algo.target_pct / 100)
     md(f'<div class="fo-sum">{_md_inline(_summary(algo))}</div>')
+    st.caption("The box above is exactly what will happen. Each switch below changes it. Start and Stop stay on the left, under Algorithm.")
 
-    st.markdown("##### Quick setup")
-    cur = _current_preset(algo)
-    cols = st.columns(3)
-    for col, name in zip(cols, PRESETS):
-        col.button(name, key=f"fo_preset_{name}", on_click=_apply_preset, args=(name,), width="stretch",
-                   type="primary" if cur == name else "secondary", help=PRESET_HINT[name])
-    st.caption(f"Settings match: **{cur}**. " + (PRESET_HINT[cur] + "." if cur in PRESET_HINT else "You changed something below - that's fine."))
+    st.markdown("##### Algo trades")
+    names = _choice_labels()
+    st.multiselect("Buy and sell these", names, key="fo_underlyings",
+                   help="The algo only trades the names you tick. One name means only that name. Several names means each one, on its own signal, the same way as Nifty.")
+    picked = st.session_state.get("fo_underlyings") or []
+    st.caption("Chart and option chain stay on the symbol in the dropdown. This list is what the algo buys and sells."
+               + (f" {len(picked)} selected." if picked else " Pick at least one."))
 
-    with st.expander("When to buy", expanded=False):
-        c = st.columns(2)
-        c[0].toggle("Buy automatically on signals", _D.auto_entry, key="fo_auto_entry", help="Off = the algo watches only; you place trades yourself.")
-        c[1].toggle("Avoid expiry day", _D.avoid_expiry_day, key="fo_avoid_expiry_day", help="Use the next expiry when the nearest one is today (options decay very fast on expiry day).")
-        st.toggle("Confirm with option chain", _D.require_chain_confirm, key="fo_require_chain_confirm",
-                  help="Buy only when Option Chain Intelligence gives the same direction (Call/Put). Otherwise the entry is skipped and the reason is logged.")
-        c = st.columns(2)
-        c[0].number_input("Minimum signal score", 50.0, 100.0, _D.min_score, 1.0, key="fo_min_score",
-                          help="Only trade signals scoring at least this much out of 100. Higher = fewer but stronger setups.")
-        c[1].selectbox("How to choose lots", ["fixed", "risk"], key="fo_sizing",
-                       format_func=lambda k: "Fixed number of lots" if k == "fixed" else "From my risk limit (Settings → Risk)")
-        c = st.columns(3)
-        c[0].number_input("Lots per trade", 1, HARD_MAX_LOTS, _D.lots, 1, key="fo_lots")
-        c[1].number_input("Never more than (lots)", 1, HARD_MAX_LOTS, _D.max_lots, 1, key="fo_max_lots")
-        c[2].number_input("Open positions at once", 1, 5, _D.max_open_positions, 1, key="fo_max_open_positions")
-        st.caption(f"1 lot = NIFTY {lots_info['NIFTY 50']} units (taken from Groww's contract list when available).")
+    st.markdown("##### When it buys")
+    st.toggle("Buy as soon as a tag appears", key="fo_auto_entry")
+    st.caption("On: STRAT BUY or BUY CE buys a call, and STRAT SELL or BUY PE buys a put, when that candle closes. Off: nothing is bought for you. You can still tap a price on the option chain.")
+    st.toggle("Skip the expiry that ends today", key="fo_avoid_expiry_day")
+    st.caption("On expiry day an option can lose value quickly even if NIFTY barely moves. On: use the next expiry. Off: use the nearest expiry, including today.")
+    st.toggle("Also require the option chain to agree", key="fo_require_chain_confirm")
+    st.caption("On: a call is bought only if Option Chain Intelligence also says call, and the same for a put. If they disagree, that buy is skipped. Off: the chart tag alone is enough.")
 
-    with st.expander("How to exit", expanded=False):
-        c = st.columns(2)
-        c[0].number_input("Stop-loss (% of price paid)", 5.0, 90.0, _D.sl_pct, 1.0, key="fo_sl_pct", help="Sell if the option falls this far below your buy price.")
-        c[1].number_input("Target (% gain, 0 = none)", 0.0, 500.0, _D.target_pct, 5.0, key="fo_target_pct", help="Sell when the option is this far above your buy price.")
-        c = st.columns(3)
-        c[0].toggle("Trailing stop", _D.use_trailing, key="fo_use_trailing", help="After a profit, move the stop up behind the highest price so gains are protected.")
-        c[1].number_input("Trail starts at (+%)", 5.0, 200.0, _D.trail_activate_pct, 1.0, key="fo_trail_activate_pct")
-        c[2].number_input("Trail distance (%)", 3.0, 60.0, _D.trail_pct, 1.0, key="fo_trail_pct")
-        c = st.columns(3)
-        c[0].toggle("Sell automatically", _D.auto_exit, key="fo_auto_exit", help="Off = no automatic selling; you must exit yourself.")
-        c[1].toggle("Exit on signal flip", _D.exit_on_opposite, key="fo_exit_on_opposite", help="Close the trade if the engine now signals the opposite direction.")
-        c[2].toggle("Exit on index stop", _D.exit_on_index_stop, key="fo_exit_on_index_stop", help="Close the trade if the index crosses the stop-loss level of the signal.")
-        st.caption(f"Always: squares off at {_D.square_off[0]}:{_D.square_off[1]:02d}; no new entries after {_D.no_entry_after[0]}:{_D.no_entry_after[1]:02d}.")
+    st.markdown("##### How big each buy is")
+    st.selectbox("How many lots", ["fixed", "risk"], key="fo_sizing",
+                 format_func=lambda k: "Same number every trade" if k == "fixed" else "Worked out from my risk %")
+    fixed = st.session_state.get("fo_sizing", _D.sizing) == "fixed"
+    st.caption("Same number uses the lots box below. Risk uses the % you set in Settings → Risk, and still cannot go above the cap.")
+    st.number_input("Lots on each buy", min_value=1, max_value=HARD_MAX_LOTS, step=1, key="fo_lots", disabled=not fixed)
+    st.caption(f"Used only when the choice above is “same number”. 1 lot of NIFTY is {lot} units, so the cost is the option price × {lot} × lots.")
+    st.number_input("Never buy more than this many lots", min_value=1, max_value=HARD_MAX_LOTS, step=1, key="fo_max_lots")
+    st.caption("A cap on one order. Risk mode cannot go past it either.")
+    st.number_input("Trades open at the same time", min_value=1, max_value=30, step=1, key="fo_max_open_positions")
+    st.caption("At 1, a new tag does nothing while a trade is still open. Set this to at least the number of names the algo trades if you want one position in each.")
 
-    with st.expander("Daily safety limits", expanded=False):
-        c = st.columns(3)
-        c[0].number_input("Stop for the day after losing (₹)", 100.0, 1_000_000.0, _D.max_daily_loss, 100.0, key="fo_max_daily_loss",
-                          help="Realised plus open loss. When reached the algo sells everything and stops for the day.")
-        c[1].number_input("Max trades per day", 1, 30, _D.max_trades_per_day, 1, key="fo_max_trades_per_day")
-        c[2].number_input("Rest after a loss (min)", 0, 120, _D.cooldown_min_after_loss, 1, key="fo_cooldown_min_after_loss")
+    st.markdown("##### When it sells")
+    st.toggle("Let the algo sell", key="fo_auto_exit")
+    st.caption("On: it sells at the stop, the target, the trailing stop, a flipped signal, or at 15:15. Off: it never sells. You close the trade yourself.")
+    st.number_input("Stop-loss, % below the price you paid", min_value=5.0, max_value=90.0, step=1.0, key="fo_sl_pct")
+    st.caption(f"Paid ₹100, this sells near ₹{stop_at:.0f}. It limits the loss. It does not remove it.")
+    st.number_input("Profit target, % above the price you paid (0 = none)", min_value=0.0, max_value=500.0, step=5.0, key="fo_target_pct")
+    st.caption(f"Paid ₹100, this sells near ₹{goal:.0f}." if algo.target_pct else "0 means no profit target. The trailing stop or the 15:15 square-off closes the trade.")
+    st.toggle("Move the stop up once you are in profit", key="fo_use_trailing")
+    st.caption("After the option is up enough, the stop follows the highest price. If price falls back to the stop, it sells. The stop only moves up.")
+    st.number_input("Start trailing after the option is up by %", min_value=5.0, max_value=200.0, step=1.0, key="fo_trail_activate_pct")
+    st.caption("Trailing stays off until the gain reaches this. Before that, only the stop-loss above is active.")
+    st.number_input("Keep the stop this % under the highest price", min_value=3.0, max_value=60.0, step=1.0, key="fo_trail_pct")
+    st.caption(f"If the option peaks at ₹120, the stop sits near ₹{120 * (1 - algo.trail_pct / 100):.0f}. A later higher peak moves it up. It never moves down.")
+    st.toggle("Sell if the opposite tag appears", key="fo_exit_on_opposite")
+    st.caption("You are in a call and STRAT SELL or BUY PE appears, or the reverse. The open trade is sold before a new one is considered.")
+    st.toggle("Sell if NIFTY crosses the signal's stop", key="fo_exit_on_index_stop")
+    st.caption("The tag that opened the trade has a stop on the index. If NIFTY goes through that level, the option is sold even if the option price has not hit its own stop.")
+    st.number_input("Minutes to wait after a losing trade", min_value=0, max_value=120, step=1, key="fo_cooldown_min_after_loss")
+    st.caption("After a trade is sold at a loss, ignore new tags for this long. 0 means the next tag can buy immediately.")
+    st.caption(f"Two times are fixed: no new buy after {_D.no_entry_after[0]}:{_D.no_entry_after[1]:02d}, and any trade still open is sold at {_D.square_off[0]}:{_D.square_off[1]:02d}.")
+    _save_settings()
+    if trader.analysis_fn is not None and trader.data_broker is not None:
+        algo = _algo_cfg(ctx)
+        for name in algo.underlyings:
+            trader.app_cfgs.setdefault(name, _cfg_for(ctx, name))
+        trader.configure(algo, trader.app_cfgs, trader.analysis_fn, trader.chain_fn, trader.data_broker)
 
 
 def _md_inline(text: str) -> str:
@@ -275,7 +454,6 @@ def _md_inline(text: str) -> str:
 
 
 def _status_card(trader: AutoTrader) -> None:
-    @st.fragment(run_every=3)
     def body() -> None:
         s = trader.snapshot()
         halted, running, live = s["day"]["halted"], s["running"], s["mode"] == "LIVE"
@@ -294,50 +472,106 @@ def _status_card(trader: AutoTrader) -> None:
         err = f'<div class="er">Last error: {esc(s["last_error"])}</div>' if s["last_error"] else ""
         warn = ('<div class="wn">Exits are handled by this running app. If you close the app or the server stops, open positions are NOT protected.</div>'
                 if running and any(p["status"] == "OPEN" for p in s["positions"]) else "")
-        md(f'<div class="fo-status {cls}"><div class="top"><span class="fo-tag {"live" if live else "paper"}">{s["mode"]}</span>'
+        md(f'<div class="fo-status {cls}"><div class="top"><span class="fo-tag {"live" if live else "paper"}">{"Live" if live else "Paper"}</span>'
            f'<b>Algo {head}</b></div><div class="sub">{esc(sub)}</div>{lines and f"<div class=ck>{lines}</div>"}{err}{warn}</div>')
     body()
 
 
+_PAPER_CHOICE = "Paper (simulated - no real orders)"
+_LIVE_CHOICE = "Live (real money)"
+
+
+def _sync_exec_mode(trader: AutoTrader) -> None:
+    """Apply Paper before the page is drawn.
+
+    The radio stores the choice before this run starts. Switching the trader here
+    means the Orders label and the status tag match the button the user just pressed.
+    """
+    if "fo_exec_mode" not in st.session_state:
+        st.session_state["fo_exec_mode"] = _LIVE_CHOICE if trader.mode == "LIVE" else _PAPER_CHOICE
+    if str(st.session_state.get("fo_exec_mode") or "").startswith("Paper") and trader.mode == "LIVE":
+        trader.set_paper()
+
+
+def _on_exec_mode() -> None:
+    """Paper / Live changed. Refresh the labels only, not the chart."""
+    _sync_exec_mode(get_trader())
+    st.rerun(["fo_controls", "fo_top", "fo_side"])
+
+
+def _enable_live() -> None:
+    """Button callback: runs before the PIN boxes are drawn, so their values can be cleared."""
+    pin = "".join(ch for ch in str(st.session_state.get("fo_pin", "")) if ch.isdigit())
+    again = "".join(ch for ch in str(st.session_state.get("fo_pin2", "")) if ch.isdigit())
+    st.session_state["fo_pin"] = ""
+    st.session_state["fo_pin2"] = ""
+    if not groww_pin_ready():
+        if len(pin) != 4 or pin != again:
+            st.session_state["fo_pin_err"] = "Enter the same 4-digit Groww PIN in both boxes."
+            return
+        save_groww_pin(pin)
+    elif not verify_groww_pin(pin):
+        st.session_state["fo_pin_err"] = "Groww PIN did not match. Live trading is NOT on."
+        return
+    st.session_state.pop("fo_pin_err", None)
+    trader = get_trader()
+    # A trader kept alive since before the PIN change still requires the old phrase argument.
+    if "phrase" in getattr(trader.arm_live, "__code__").co_varnames:
+        trader.arm_live("ENABLE LIVE TRADING")
+    else:
+        trader.arm_live()
+    st.rerun(["fo_controls", "fo_top", "fo_side"])
+
+
+@st.fragment(key="fo_controls")
 def _controls(ctx, trader: AutoTrader, client) -> None:
     _status_card(trader)
 
-    mode = st.radio("Orders", ["Paper (simulated - no real orders)", "Live (real money)"], horizontal=True, key="fo_exec_mode",
-                    index=1 if trader.mode == "LIVE" else 0, disabled=trader.running,
+    mode = st.radio("Orders", [_PAPER_CHOICE, _LIVE_CHOICE], horizontal=True, key="fo_exec_mode",
+                    on_change=_on_exec_mode, disabled=trader.running,
                     help="Stop the algo to change this. Paper uses live option prices but never sends a real order.")
-    if mode.startswith("Paper") and trader.mode == "LIVE":
-        trader.set_paper()
+    with st.container(key="fo_mode_note"):
+        _mode_note(trader, mode)
+    with st.container(key="fo_actions"):
+        _action_buttons(ctx, trader)
+
+
+def _mode_note(trader: AutoTrader, mode: str) -> None:
     if mode.startswith("Live") and not trader.live_armed:
         md('<div class="fo-warn"><b>Live mode sends real orders to your Groww account.</b> The algorithm can lose money, including the whole premium '
-           'on every trade, and exits are managed by this app. Try Paper mode first and keep it to 1 lot. Type the phrase below to arm live trading.</div>')
-        phrase = st.text_input(f"Type {LIVE_PHRASE} to arm", key="fo_phrase")
+           'on every trade, and exits are managed by this app. Try Paper mode first and keep it to 1 lot. Enter your 4-digit Groww PIN to turn it on.</div>')
+        first = not groww_pin_ready()
+        st.text_input("Groww PIN", type="password", key="fo_pin", max_chars=4,
+                      help="The 4-digit PIN you use to open Groww.")
+        if first:
+            st.text_input("Enter the PIN again", type="password", key="fo_pin2", max_chars=4)
+        if err := st.session_state.get("fo_pin_err"):
+            st.error(err)
         with st.container(key="fo_live"):
-            if st.button("Arm live trading", key="fo_arm"):
-                if not trader.arm_live(phrase):
-                    st.error("Phrase did not match. Live trading is NOT armed.")
-                st.rerun()
+            st.button("Enable live trading", key="fo_arm", on_click=_enable_live)
     elif trader.live_armed:
         st.error("LIVE TRADING IS ARMED: orders are real.")
 
+
+def _action_buttons(ctx, trader: AutoTrader) -> None:
     no_index = not _algo_cfg(ctx).underlyings
     c = st.columns(4)
-    if c[0].button("▶ Start", type="primary", width="stretch", disabled=trader.running or no_index,
-                   help="Start the algorithm" if not no_index else "Select at least one index first (When to buy)"):
+    if c[0].button("▶ Start", type="primary", width="stretch", key="fo_start", disabled=trader.running or no_index,
+                   help="Start the algorithm" if not no_index else "Select at least one index first"):
         try:
             trader.start()
         except Exception as exc:
             st.error(str(exc))
         st.rerun()
-    if c[1].button("⏹ Stop", width="stretch", disabled=not trader.running, help="Stop the algorithm. Open positions are NOT monitored afterwards."):
+    if c[1].button("⏹ Stop", width="stretch", key="fo_stop", disabled=not trader.running, help="Stop the algorithm. Open positions are NOT monitored afterwards."):
         trader.stop()
         st.rerun()
-    if c[2].button("⛔ Exit all", width="stretch", help="Sell every position the algo or you opened here"):
+    if c[2].button("⛔ Exit all", width="stretch", key="fo_sq", help="Sell every position the algo or you opened here"):
         n = trader.square_off_all("Manual square-off")
         st.toast(f"Exit orders sent for {n} position(s)")
-    if c[3].button("Resume", width="stretch", disabled=not trader.day.halted, help="Clear a halt (daily loss limit or repeated errors)"):
+    if c[3].button("Resume", width="stretch", key="fo_resume", disabled=not trader.day.halted, help="Clear a halt caused by repeated errors"):
         trader.resume()
         st.rerun()
-    _setting_widgets(ctx, trader)
 
 
 _LEVEL_ICON = {"info": "ℹ️", "warn": "⚠️", "error": "⛔"}
@@ -351,14 +585,13 @@ def _friendly(msg: str) -> str:
 
 
 def _activity(trader: AutoTrader) -> None:
-    @st.fragment(run_every=4)
     def body() -> None:
         s = trader.snapshot()
         d = s["day"]
         c = st.columns(4)
         kpi(c[0], "Realised today", _inr(d["realized"], True), "after estimated charges", _tone(d["realized"]))
         kpi(c[1], "Open P&L", _inr(s["unrealized"], True), "unrealised", _tone(s["unrealized"]))
-        kpi(c[2], "Trades today", f"{d['trades']}", f"of {s['cfg'].max_trades_per_day} allowed")
+        kpi(c[2], "Trades today", f"{d['trades']}", "opened by the algo")
         kpi(c[3], "Orders sent", f"{d['orders']}", "today")
         ev = pd.DataFrame(s["events"][::-1])
         if ev.empty:
@@ -371,15 +604,33 @@ def _activity(trader: AutoTrader) -> None:
     body()
 
 
+def _refresh_open_prices(trader: AutoTrader) -> None:
+    """Stamp the latest price on each open trade. Works on a trader cached before mark_open existed."""
+    mark = getattr(trader, "mark_open", None)
+    if callable(mark):
+        mark()
+        return
+    try:
+        open_pos = trader._open()
+        broker = trader.broker
+        ltps = broker.ltp([p.symbol for p in open_pos]) if open_pos and broker is not None else {}
+    except Exception:
+        return
+    for p in open_pos:
+        px = ltps.get(p.symbol)
+        if px:
+            p.last_ltp = px
+
+
 def _top_strip(trader: AutoTrader, data_broker: GrowwBroker) -> None:
-    """One line of numbers that matter: mode, algo state, today's P&L against the loss limit, trades, funds."""
-    @st.fragment(run_every=4)
+    """One line of numbers that matter: mode, algo state, today's P&L, trades, funds."""
+    @st.fragment(key="fo_top", run_every=4)
     def body() -> None:
+        _refresh_open_prices(trader)
         s = trader.snapshot()
-        d, cfg = s["day"], s["cfg"]
+        d = s["day"]
         pnl = d["realized"] + s["unrealized"]
         state = "Halted" if d["halted"] else "Running" if s["running"] else "Stopped"
-        used = max(0.0, -pnl) / cfg.max_daily_loss * 100 if cfg.max_daily_loss else 0.0
         ss, now = st.session_state, time.time()
         hit = ss.get("fo_funds")
         if not hit or now - hit[0] > 20:
@@ -391,72 +642,245 @@ def _top_strip(trader: AutoTrader, data_broker: GrowwBroker) -> None:
         c = st.columns(5, gap="small")
         kpi(c[0], "Orders", "LIVE" if s["mode"] == "LIVE" else "Paper", "real money" if s["mode"] == "LIVE" else "simulated", "down" if s["mode"] == "LIVE" else "flat")
         kpi(c[1], "Algo", state, "trading by your rules" if s["running"] else "watching only", "down" if d["halted"] else "up" if s["running"] else "flat")
-        kpi(c[2], "Today's P&L", _inr(pnl, True), f"{used:.0f}% of the ₹{cfg.max_daily_loss:,.0f} loss limit", _tone(pnl), bar=min(used, 100))
-        kpi(c[3], "Trades today", f"{d['trades']} / {cfg.max_trades_per_day}", f"{sum(p['status'] == 'OPEN' for p in s['positions'])} open now")
+        kpi(c[2], "Today's P&L", _inr(pnl, True), "realised + open", _tone(pnl))
+        kpi(c[3], "Trades today", f"{d['trades']}", f"{sum(p['status'] == 'OPEN' for p in s['positions'])} open now")
         kpi(c[4], "Groww funds", f"₹{hit[1]:,.0f}" if hit[1] is not None else "-", "available for F&O" if hit[1] is not None else "could not load")
     body()
 
 
 # ============================================================================= right: Groww-style panel
-def _pos_frame(trader: AutoTrader, source: str, data_broker: GrowwBroker) -> pd.DataFrame:
-    s = trader.snapshot()
+def _pos_rows(trader: AutoTrader, source: str, data_broker: GrowwBroker, status: str = "OPEN") -> list[dict]:
+    """Rows shaped like Groww's Positions list: contract, B/S, qty, avg, LTP, P&L."""
     if source == "Algo & paper":
-        rows = [dict(Contract=p["symbol"], Side=p["kind"], Qty=p["qty"], Entry=p["entry"], LTP=p["last_ltp"] or p["entry"],
-                     PnL=(p["last_ltp"] - p["entry"]) * p["qty"] if p["last_ltp"] else 0.0, SL=p["sl"], Target=p["target"] or None,
-                     By=p["source"] + ("" if p["managed"] else " (unmanaged)"))
-                for p in s["positions"] if p["status"] == "OPEN"]
-        return pd.DataFrame(rows)
+        out = []
+        for p in trader.snapshot()["positions"]:
+            if p["status"] != status:
+                continue
+            entry, qty = float(p["entry"]), int(p["qty"])
+            if status == "OPEN":
+                ltp = float(p["last_ltp"] or entry)
+                pnl = (ltp - entry) * qty
+            else:
+                ltp = float(p["exit_price"] if p.get("exit_price") is not None else entry)
+                pnl = float(p["pnl"] if p.get("pnl") is not None else (ltp - entry) * qty)
+            out.append(dict(symbol=p["symbol"], side="BUY" if qty >= 0 else "SELL", qty=abs(qty), entry=entry, ltp=ltp,
+                            pnl=pnl, sl=p.get("sl"), target=p.get("target") or None,
+                            note=p["source"] + ("" if p.get("managed", True) else " · unmanaged"),
+                            why=p.get("exit_reason") or "", kind=p.get("kind") or ""))
+        return out
+    if status != "OPEN":
+        return []
     pos = data_broker.positions()
     ltps = data_broker.ltp([p.symbol for p in pos]) if pos else {}
-    return pd.DataFrame([dict(Contract=p.symbol, Side="", Qty=p.qty, Entry=p.avg, LTP=ltps.get(p.symbol, p.avg),
-                              PnL=(ltps.get(p.symbol, p.avg) - p.avg) * p.qty, SL=None, Target=None, By="Groww account") for p in pos])
+    rows = []
+    for p in pos:
+        ltp = float(ltps.get(p.symbol, p.avg))
+        rows.append(dict(symbol=p.symbol, side="BUY" if p.qty >= 0 else "SELL", qty=abs(int(p.qty)), entry=float(p.avg),
+                         ltp=ltp, pnl=(ltp - p.avg) * p.qty, sl=None, target=None, note=p.product or "MIS", why="", kind=""))
+    return rows
 
 
-_POS_CFG = {"Entry": st.column_config.NumberColumn(format="%.2f"), "LTP": st.column_config.NumberColumn(format="%.2f"),
-            "PnL": st.column_config.NumberColumn("P&L ₹", format="%.0f"), "SL": st.column_config.NumberColumn(format="%.2f"),
-            "Target": st.column_config.NumberColumn(format="%.2f")}
+def _pnl_pct(entry: float, ltp: float, side: str) -> float | None:
+    if not entry:
+        return None
+    move = (ltp - entry) / entry * 100
+    return move if side == "BUY" else -move
+
+
+def _pos_card_html(row: dict, closed: bool = False) -> str:
+    side = row["side"]
+    badge = "buy" if side == "BUY" else "sell"
+    pct = _pnl_pct(row["entry"], row["ltp"], side)
+    tone = _tone(row["pnl"])
+    pct_txt = f"{pct:+.2f}%" if pct is not None else ""
+    right_label = "Exit" if closed else "LTP"
+    bits = [f'<span class="gp-badge {badge}">{esc(side[0])}</span>', f"Qty {row['qty']}"]
+    if row.get("kind"):
+        bits.append(esc(row["kind"]))
+    if row.get("note"):
+        bits.append(esc(row["note"]))
+    sl = ""
+    if not closed and (row.get("sl") or row.get("target")):
+        parts = []
+        if row.get("sl"):
+            parts.append(f"SL <b>₹{row['sl']:,.2f}</b>")
+        if row.get("target"):
+            parts.append(f"TGT <b>₹{row['target']:,.2f}</b>")
+        sl = f'<div class="sl">{" · ".join(parts)}</div>'
+    why = f'<div class="sl">{esc(row["why"])}</div>' if closed and row.get("why") else ""
+    return (
+        f'<div class="gp-card"><div class="top"><div class="sym">{esc(row["symbol"])}</div></div>'
+        f'<div class="meta">{" · ".join(bits)}</div>'
+        f'<div class="px"><div class="avg">Avg <b>₹{row["entry"]:,.2f}</b><br>{right_label} <b>₹{row["ltp"]:,.2f}</b></div>'
+        f'<div class="pnl {tone}">{esc(_inr(row["pnl"], True))}<small>{esc(pct_txt)}</small></div></div>'
+        f'{sl}{why}</div>'
+    )
 
 
 def _positions_tab(trader: AutoTrader, data_broker: GrowwBroker) -> None:
     source = st.radio("Show", ["Algo & paper", "My Groww account"], horizontal=True, key="fo_src", label_visibility="collapsed")
+    status = "OPEN"
+    if source == "Algo & paper":
+        status = st.radio("Status", ["Open", "Closed"], horizontal=True, key="fo_pos_status", label_visibility="collapsed")
+        status = "OPEN" if status == "Open" else "CLOSED"
     try:
-        df = _pos_frame(trader, source, data_broker)
+        rows = _pos_rows(trader, source, data_broker, status)
     except Exception as exc:
         st.error(f"Could not load positions: {exc}")
         return
-    if df.empty:
-        st.info("No open positions." + (" Your Groww F&O account has none." if source != "Algo & paper" else ""))
+    total = sum(r["pnl"] for r in rows)
+    label = "Total P&L" if status == "OPEN" else "Realised P&L"
+    sub = f"{len(rows)} position{'s' if len(rows) != 1 else ''}" + (" · open" if status == "OPEN" else " · closed today")
+    md(f'<div class="gp-sum"><div class="l">{esc(label)}</div>'
+       f'<div class="v {_tone(total)}">{esc(_inr(total, True))}</div><div class="s">{esc(sub)}</div></div>')
+    if not rows:
+        msg = "No open positions." if status == "OPEN" else "No closed positions today."
+        if source != "Algo & paper" and status == "OPEN":
+            msg += " Your Groww F&O account has none."
+        st.info(msg)
+        return
+    for i, row in enumerate(rows):
+        if status == "CLOSED":
+            md(_pos_card_html(row, closed=True))
+            continue
+        left, right = st.columns([5, 1.15], gap="small")
+        with left:
+            md(_pos_card_html(row))
+        with right:
+            if st.button("Exit", width="stretch", key=f"fo_x_{source}_{i}_{row['symbol']}"):
+                st.toast(trader.exit_symbol(row["symbol"]))
+    if status == "OPEN" and st.button("Exit all", width="stretch", key=f"fo_exit_all_{source}"):
+        for row in rows:
+            st.toast(trader.exit_symbol(row["symbol"]))
+
+
+def _order_status_view(status: str) -> tuple[str, str]:
+    s = (status or "").upper()
+    if s == "FILLED":
+        return "Executed", "ok"
+    if s == "OPEN":
+        return "Open", "open"
+    if s == "CANCELLED":
+        return "Cancelled", "mut"
+    if s == "REJECTED":
+        return "Rejected", "bad"
+    return status or "—", "mut"
+
+
+def _opt_parts(symbol: str) -> tuple[str, float | None, str]:
+    """Parse 'NIFTY26DEC26500CE' / 'NIFTY25N1823400CE' → (NIFTY, 26500, CE)."""
+    m = re.search(r"^([A-Z]+).*?(\d+)(CE|PE)$", (symbol or "").upper())
+    if not m:
+        return symbol or "", None, ""
+    under, digits, kind = m.group(1), m.group(2), m.group(3)
+    strike = float(digits)
+    if strike >= 100_000:                          # date digits glued on, e.g. 1823400 → 23400
+        strike = float(digits[-5:])
+    return under, strike, kind
+
+
+def _strike_txt(strike: float | None) -> str:
+    return "—" if strike is None else f"{strike:,.0f}"
+
+
+def _order_title(symbol: str) -> str:
+    under, strike, kind = _opt_parts(symbol)
+    if strike is None:
+        return symbol
+    word = "CE" if kind == "CE" else "PE" if kind == "PE" else kind
+    return f"{under} {_strike_txt(strike)} {word}"
+
+
+def _first_buy_sell(orders) -> tuple[str, str]:
+    """Earliest filled buy and sell strikes, e.g. ('26500 BUY', '26550 SELL')."""
+    filled = [o for o in orders if str(o.status).upper() == "FILLED"]
+    filled.sort(key=lambda o: o.created or "")
+    buy = sell = ""
+    for o in filled:
+        _, strike, _ = _opt_parts(o.symbol)
+        if strike is None:
+            continue
+        side = str(o.side or "").upper()
+        if side == "BUY" and not buy:
+            buy = f"{_strike_txt(strike)} BUY"
+        elif side == "SELL" and not sell:
+            sell = f"{_strike_txt(strike)} SELL"
+        if buy and sell:
+            break
+    return buy, sell
+
+
+def _order_card_html(o) -> str:
+    side = str(o.side or "").upper()
+    badge = "buy" if side == "BUY" else "sell"
+    label, tone = _order_status_view(o.status)
+    time_s = (o.created or "")[-8:]
+    qty = f"{int(o.filled)}/{int(o.qty)}" if o.filled and o.filled != o.qty else f"{int(o.qty)}"
+    otype = str(o.order_type or "LIMIT").upper()
+    type_line = otype + (f" · ₹{float(o.price):,.2f}" if otype == "LIMIT" and o.price and not o.avg_price else "")
+    if o.avg_price:
+        px_txt = f'Avg <b>₹{float(o.avg_price):,.2f}</b>'
+    elif o.price:
+        px_txt = f'Price <b>₹{float(o.price):,.2f}</b>'
     else:
-        total = df["PnL"].sum()
-        st.markdown(f"**Open P&L** <span style='color:{'#22c55e' if total >= 0 else '#ef4444'}'>{_inr(total, True)}</span>", unsafe_allow_html=True)
-        ev = st.dataframe(df, hide_index=True, width="stretch", column_config=_POS_CFG,
-                          on_select="rerun", selection_mode="single-row", key=f"fo_pos_{source}")
-        c = st.columns(2)
-        if c[0].button("Exit selected", width="stretch", disabled=not ev.selection.rows, key=f"fo_exit_{source}"):
-            st.toast(trader.exit_symbol(df.iloc[ev.selection.rows[0]]["Contract"]))
-        if c[1].button("Exit all shown", width="stretch", key=f"fo_exit_all_{source}"):
-            for sym in df["Contract"]:
-                st.toast(trader.exit_symbol(sym))
-    closed = [p for p in trader.snapshot()["positions"] if p["status"] == "CLOSED"]
-    if closed and source == "Algo & paper":
-        with st.expander(f"Closed today ({len(closed)})"):
-            st.dataframe(pd.DataFrame([dict(Contract=p["symbol"], Entry=p["entry"], Exit=p["exit_price"], PnL=p["pnl"], Why=p["exit_reason"])
-                                       for p in closed]), hide_index=True, width="stretch")
+        px_txt = esc(otype)
+    _, strike, kind = _opt_parts(o.symbol)
+    strike_bit = f'{_strike_txt(strike)} {kind}'.strip() if strike is not None else ""
+    meta = [f'<span class="gp-badge {badge}">{esc(side[:1] or "?")}</span>', esc(side)]
+    if strike_bit:
+        meta.append(f'<b>{esc(strike_bit)}</b>')
+    meta += [f"Qty {esc(qty)}", esc(time_s)]
+    remark = f'<div class="sl">{esc(o.remark)}</div>' if getattr(o, "remark", "") else ""
+    return (
+        f'<div class="gp-card"><div class="top"><div class="sym">{esc(_order_title(o.symbol))}</div>'
+        f'<span class="gp-st {tone}">{esc(label)}</span></div>'
+        f'<div class="meta">{" · ".join(meta)}</div>'
+        f'<div class="px"><div class="avg">{esc(type_line)}<br>{px_txt}</div>'
+        + (f'<div class="pnl {"up" if side == "BUY" else "dn"}">{esc(_strike_txt(strike))}'
+           f'<small>{esc(side)}</small></div>' if strike is not None else "")
+        + f'</div>{remark}</div>'
+    )
 
 
 def _orders_tab(trader: AutoTrader, data_broker: GrowwBroker) -> None:
     source = st.radio("Show", ["Algo & paper", "My Groww account"], horizontal=True, key="fo_src_o", label_visibility="collapsed")
     try:
-        orders = (trader.paper.orders() if trader.paper else []) if source == "Algo & paper" else data_broker.orders()
+        broker = (trader.paper if source == "Algo & paper" else data_broker)
+        orders = broker.orders() if broker else []
     except Exception as exc:
         st.error(f"Could not load orders: {exc}")
         return
-    if not orders:
-        st.info("No orders yet.")
+    filt = st.radio("Status", ["All", "Executed", "Open", "Cancelled", "Rejected"], horizontal=True,
+                    key="fo_ord_status", label_visibility="collapsed")
+    want = {"Executed": "FILLED", "Open": "OPEN", "Cancelled": "CANCELLED", "Rejected": "REJECTED"}.get(filt)
+    shown = [o for o in orders if want is None or str(o.status).upper() == want]
+    buy, sell = _first_buy_sell(orders)
+    nifty_line = " · ".join(x for x in (buy, sell) if x) or "no filled NIFTY strikes yet"
+    book = "Paper" if trader.mode != "LIVE" else "Live"
+    md(f'<div class="gp-sum"><div class="l">Orders</div>'
+       f'<div class="v flat">{len(shown)}</div>'
+       f'<div class="s">{esc(book)} · {esc(filt.lower())} · {esc(source)}</div>'
+       f'<div class="s" style="margin-top:6px;font-size:.92rem;color:var(--txt)">'
+       f'<b>NIFTY</b> {esc(nifty_line)}</div></div>')
+    if not shown:
+        st.info("No orders yet." if not orders else f"No {filt.lower()} orders.")
         return
-    st.dataframe(pd.DataFrame([dict(Time=o.created[-8:], Contract=o.symbol, Side=o.side, Qty=o.qty, Filled=o.filled, Price=o.price or None,
-                                    Avg=o.avg_price or None, Status=o.status, Type=o.order_type) for o in orders]),
-                 hide_index=True, width="stretch", height=360)
+    for i, o in enumerate(shown):
+        open_ = str(o.status).upper() == "OPEN" and broker is not None
+        if open_:
+            left, right = st.columns([5, 1.15], gap="small")
+            with left:
+                md(_order_card_html(o))
+            with right:
+                if st.button("Cancel", width="stretch", key=f"fo_oc_{source}_{i}_{o.order_id}"):
+                    try:
+                        broker.cancel(o.order_id)
+                        st.toast(f"Cancelled {o.symbol}")
+                        st.rerun()
+                    except Exception as exc:
+                        st.toast(f"Cancel failed: {exc}")
+        else:
+            md(_order_card_html(o))
 
 
 def _funds_tab(trader: AutoTrader, data_broker: GrowwBroker, client) -> None:
@@ -489,6 +913,125 @@ def _funds_tab(trader: AutoTrader, data_broker: GrowwBroker, client) -> None:
         st.caption("Shows the raw Groww replies so you can confirm the figures above match your account before using Live mode.")
 
 
+def _num(v) -> float | None:
+    try:
+        x = float(v)
+    except (TypeError, ValueError):
+        return None
+    return None if x != x else x
+
+
+def _oi_txt(n) -> str:
+    n = _num(n) or 0.0
+    if n >= 1_00_00_000:
+        return f"{n / 1_00_00_000:.2f}Cr"
+    if n >= 1_00_000:
+        return f"{n / 1_00_000:.2f}L"
+    if n >= 1000:
+        return f"{n / 1000:.1f}K"
+    return f"{n:.0f}"
+
+
+def _parse_pick(raw: str) -> tuple[float, str] | None:
+    """'25900-CE' from a chain price tap. None when it is not a call or put strike."""
+    if not raw or "-" not in raw:
+        return None
+    strike_s, kind = raw.rsplit("-", 1)
+    if kind not in ("CE", "PE"):
+        return None
+    strike = _num(strike_s)
+    return None if strike is None else (strike, kind)
+
+
+def _strike_hit(index, strike: float) -> float | None:
+    for k in index:
+        if abs(float(k) - strike) < 1e-4:
+            return float(k)
+    return None
+
+
+def _oi_cell(oi, mx: float, side: str, itm: bool) -> str:
+    n = _num(oi) or 0.0
+    w = 0 if n <= 0 else min(100, round(100 * n / mx))
+    itm_c = " itm" if itm else ""
+    exact = f"{n:,.0f}"
+    return (f'<div class="gc-oi {side}{itm_c}"><span class="gc-bar" style="width:{w}%"></span>'
+            f'<span title="{exact}">{_oi_txt(n)}</span></div>')
+
+
+def chain_rows(df: pd.DataFrame, spot: float, atm: float) -> list[dict]:
+    """One dict per strike, plus a spot marker between the two strikes the index sits between."""
+    if df is None or len(df) == 0:
+        return []
+    ce_max = max((_num(v) or 0.0) for v in df["ce_oi"]) or 1.0
+    pe_max = max((_num(v) or 0.0) for v in df["pe_oi"]) or 1.0
+    keys = [float(k) for k in df.index]
+    rows: list[dict] = []
+    for i, k in enumerate(keys):
+        if i and keys[i - 1] < spot < k:
+            rows.append({"spot": spot})
+        r = df.iloc[i]
+        rows.append({
+            "k": k, "call_itm": k < spot - 1e-6, "put_itm": k > spot + 1e-6, "atm": abs(k - atm) < 1e-6,
+            "ce_oi": r["ce_oi"], "pe_oi": r["pe_oi"], "ce_max": ce_max, "pe_max": pe_max,
+            "ce_ltp": r["ce_ltp"], "pe_ltp": r["pe_ltp"],
+            "ce_chg": _num(r["ce_chg_pct"]) if "ce_chg_pct" in df.columns else None,
+            "pe_chg": _num(r["pe_chg_pct"]) if "pe_chg_pct" in df.columns else None,
+        })
+    return rows
+
+
+_chain_ui = None
+
+
+def _chain_component():
+    global _chain_ui
+    if _chain_ui is None:
+        js = (Path(__file__).parent / "assets" / "fo_chain.js").read_text(encoding="utf-8")
+        _chain_ui = st.components.v2.component("fo_chain", js=js, isolate_styles=False)
+    return _chain_ui
+
+
+def _prev(ltp, chg) -> float | None:
+    n = _num(ltp)
+    c = _num(chg) if chg is not None else None
+    if not n or c is None:
+        return None
+    den = 1 + c / 100
+    return round(n / den, 4) if den else None
+
+
+def _show_chain(df: pd.DataFrame, spot: float, atm: float, pcr: float | None, name: str, selected: str | None, client, cfg):
+    """The chain is one component. Prices tick from the local quote feed; a tap reruns only this panel."""
+    if df is None or len(df) == 0:
+        st.caption("No strikes around the spot.")
+        return None
+    rows, syms = [], []
+    for row in chain_rows(df, spot, atm):
+        if "spot" in row:
+            rows.append({"spot": float(row["spot"])})
+            continue
+        k = row["k"]
+        src = df.loc[k]
+        def sym(col, src=src):
+            v = src.get(col) if col in src.index else ""
+            return v if isinstance(v, str) else ""
+        ce, pe = sym("ce_sym"), sym("pe_sym")
+        syms += [s for s in (ce, pe) if s]
+        rows.append({
+            "k": k, "atm": bool(row["atm"]), "call_itm": bool(row["call_itm"]), "put_itm": bool(row["put_itm"]),
+            "ce_sym": ce, "pe_sym": pe,
+            "ce_ltp": _num(row["ce_ltp"]) or 0, "pe_ltp": _num(row["pe_ltp"]) or 0,
+            "ce_prev": _prev(row["ce_ltp"], row["ce_chg"]), "pe_prev": _prev(row["pe_ltp"], row["pe_chg"]),
+            "ce_oi": _oi_cell(row["ce_oi"], row["ce_max"], "ce", row["call_itm"]),
+            "pe_oi": _oi_cell(row["pe_oi"], row["pe_max"], "pe", row["put_itm"]),
+        })
+    url = get_board().watch(client, cfg.data.groww_exchange, cfg.data.groww_trading_symbol, syms) if client is not None else ""
+    data = {"sig": f"{name}|{[r.get('k') for r in rows]}", "rows": rows, "spot": float(spot), "pcr": None if pcr is None else float(pcr),
+            "name": name, "selected": selected or "", "url": url, "index": cfg.data.groww_trading_symbol}
+    return _chain_component()(data=data, on_pick_change=lambda: None, key="fo_chain_live")
+
+
 def _chain_tab(ctx, label: str, cfg, client, trader: AutoTrader) -> None:
     token = client_token(client)
     try:
@@ -496,33 +1039,35 @@ def _chain_tab(ctx, label: str, cfg, client, trader: AutoTrader) -> None:
     except Exception as exc:
         st.error(f"Could not load option expiries: {exc}")
         return
-    expiry = st.selectbox("Expiry", exps, format_func=lambda d: f"{d:%d %b %Y}", key=f"fo_exp_{label}")
+    if not exps:
+        st.error("No option expiries returned.")
+        return
+    expiry = st.pills("Expiry", exps, format_func=lambda d: f"{d:%d %b}", default=exps[0], key=f"fo_exp_pill_{label}") or exps[0]
     try:
         snap = _chain(token, label, expiry.isoformat(), cfg, _client=client)
     except Exception as exc:
         st.error(f"Could not load the option chain for {expiry:%d %b}: {exc}")
         return
     for note in snap.notes[:1]:
-        st.caption(f"ℹ️ {note}")
+        st.caption(note)
     df = snap.df[(snap.df.index >= snap.atm - 8 * snap.step) & (snap.df.index <= snap.atm + 8 * snap.step)]
-    view = pd.DataFrame({"CE OI": df["ce_oi"], "CE Vol": df["ce_vol"], "CE LTP": df["ce_ltp"], "Strike": df.index, "PE LTP": df["pe_ltp"],
-                         "PE Vol": df["pe_vol"], "PE OI": df["pe_oi"]}).reset_index(drop=True)
-    view.insert(0, "ATM", ["●" if k == snap.atm else "" for k in df.index])
-    st.caption(f"Spot ₹{snap.spot:,.2f} · PCR {snap.pcr_oi:.2f} · call wall {snap.call_wall:,.0f} · put wall {snap.put_wall:,.0f}" if snap.pcr_oi
-               else f"Spot ₹{snap.spot:,.2f}")
-    ev = st.dataframe(view, hide_index=True, width="stretch", height=330, on_select="rerun", selection_mode="single-row", key=f"fo_chain_{label}",
-                      column_config={"CE LTP": st.column_config.NumberColumn(format="%.2f"), "PE LTP": st.column_config.NumberColumn(format="%.2f"),
-                                     "Strike": st.column_config.NumberColumn(format="%g"), "CE OI": st.column_config.NumberColumn(format="%d"),
-                                     "PE OI": st.column_config.NumberColumn(format="%d")})
-    if not ev.selection.rows:
-        st.caption("Select a strike row to open the order ticket.")
-        return
-    _ticket(label, cfg, trader, snap, float(df.index[ev.selection.rows[0]]))
+    slot = st.empty()
+    res = _show_chain(df, snap.spot, snap.atm, snap.pcr_oi, label, st.session_state.get("fo_pick"), client, cfg)
+    if res is not None and getattr(res, "pick", None):
+        st.session_state["fo_pick"] = res.pick
+    picked = _parse_pick(st.session_state.get("fo_pick") or "")
+    strike = _strike_hit(snap.df.index, picked[0]) if picked else None
+    with slot:
+        if picked and strike is not None:
+            _ticket(label, cfg, trader, snap, strike, picked[1])
+        elif picked:
+            st.caption("That strike is not in this expiry. Tap a price below.")
+        else:
+            st.caption("Tap a price to place that contract. Calls are on the left (green), puts on the right (red). The amber strike is ATM.")
 
 
-def _ticket(label: str, cfg, trader: AutoTrader, snap, strike: float) -> None:
+def _ticket(label: str, cfg, trader: AutoTrader, snap, strike: float, kind: str) -> None:
     with st.container(border=True):
-        kind = st.radio("Option", ["CE", "PE"], horizontal=True, key="fo_kind", format_func=lambda k: "CALL (CE)" if k == "CE" else "PUT (PE)")
         p = kind.lower()
         row = snap.df.loc[strike]
         symbol, ltp = row.get(f"{p}_sym"), float(row[f"{p}_ltp"] or 0)
@@ -530,7 +1075,10 @@ def _ticket(label: str, cfg, trader: AutoTrader, snap, strike: float) -> None:
             st.warning("The chain did not provide a tradable symbol for this contract.")
             return
         lot = cfg.risk.lot_size
-        st.markdown(f"**{label} {strike:g} {kind}** · {moneyness(strike, snap.atm, kind)} · LTP **₹{ltp:,.2f}** · lot {lot}")
+        word = "CALL" if kind == "CE" else "PUT"
+        where = {"ATM": "At the money", "ITM": "In the money", "OTM": "Out of the money"}.get(moneyness(strike, snap.atm, kind), "")
+        md(f'<div class="gc-pick {"up" if kind == "CE" else "dn"}"><b>{esc(label)} {strike:g} {word}</b>'
+           f'<span>{esc(where)} · <span data-live-sym="{esc(symbol)}">₹{ltp:,.2f}</span> · 1 lot = {lot}</span></div>')
         c = st.columns(3)
         lots = c[0].number_input("Lots", 1, HARD_MAX_LOTS, 1, 1, key="fo_t_lots")
         otype = c[1].radio("Type", ["LIMIT", "MARKET"], horizontal=True, key="fo_t_type")
@@ -558,10 +1106,10 @@ def _ticket(label: str, cfg, trader: AutoTrader, snap, strike: float) -> None:
 
 
 def _right_panel(ctx, label: str, cfg, client, trader: AutoTrader, data_broker: GrowwBroker) -> None:
-    @st.fragment(run_every=5)
+    @st.fragment(key="fo_side")
     def body() -> None:
         with st.container(border=True):
-            tabs = st.tabs(["📈 Option chain", "💼 Positions", "🧾 Orders", "💰 Funds"])
+            tabs = st.tabs(["📈 Option chain", "💼 Positions", "🧾 Orders", "💰 Funds", "⚙️ Algo settings"])
             with tabs[0]:
                 _chain_tab(ctx, label, cfg, client, trader)
             with tabs[1]:
@@ -570,14 +1118,12 @@ def _right_panel(ctx, label: str, cfg, client, trader: AutoTrader, data_broker: 
                 _orders_tab(trader, data_broker)
             with tabs[3]:
                 _funds_tab(trader, data_broker, client)
+            with tabs[4]:
+                _setting_widgets(ctx, trader)
     body()
 
 
 # ============================================================================= page
-def _toggle_drawer() -> None:
-    st.session_state["fo_drawer"] = not st.session_state.get("fo_drawer", False)
-
-
 def render(ctx) -> None:
     md(_CSS)
     client = st.session_state.get("groww")
@@ -589,8 +1135,19 @@ def render(ctx) -> None:
                 "Paper mode also needs the connection, because it uses live option prices.")
         return
 
-    trader, algo = get_trader(), _algo_cfg(ctx)
-    app_cfgs = {u: _cfg_for(ctx, u) for u in LABELS}
+    trader = get_trader()
+    _sync_exec_mode(trader)
+    _load_settings()
+    # A session halted by the old daily loss / trade cap should trade again. Error halts stay put.
+    if trader.day.halted and any(s in (trader.day.halt_reason or "") for s in ("Daily loss", "Max trades", "₹5,000")):
+        trader.resume()
+    names = _choice_labels()
+    if "fo_u" not in st.session_state or st.session_state["fo_u"] not in names:
+        st.session_state["fo_u"] = "NIFTY 50" if "NIFTY 50" in names else names[0]
+    label = st.session_state["fo_u"]
+    algo = _algo_cfg(ctx)
+    needed = list(dict.fromkeys([label, *algo.underlyings]))
+    app_cfgs = {u: _cfg_for(ctx, u) for u in needed}
     feed_key = (client_token(client), algo.interval, algo.pref, tuple(sorted((k, v.risk.lot_size, v.signal.moderate_threshold) for k, v in app_cfgs.items())))
     if st.session_state.get("fo_feed_key") != feed_key:
         st.session_state["fo_feed_key"] = feed_key
@@ -600,22 +1157,24 @@ def render(ctx) -> None:
     trader.configure(algo, app_cfgs, *st.session_state["fo_feeds"], data_broker)
 
     _top_strip(trader, data_broker)
-    label = st.segmented_control("Index", list(LABELS), default=LABELS[0], key="fo_u", label_visibility="collapsed") or LABELS[0]
-    open_ = st.session_state.get("fo_drawer", False)
-    left, right = st.columns([1.55, 1], gap="medium") if open_ else st.columns([24, 1], gap="small")
-    with left:
-        _chart_block(ctx, label, app_cfgs[label], client, trader)
-        t_algo, t_log, t_oci = st.tabs(["⚙️ Algorithm", "📋 Activity & P&L", "🧠 Chain intelligence"])
+    with st.container(key="fo_head"):
+        pick, px = st.columns([1.1, 3], gap="small", vertical_alignment="center")
+        with pick:
+            label = st.selectbox("F&O", names, key="fo_u", label_visibility="collapsed")
+        with px:
+            price_slot = st.empty()
+    with st.container(key="fo_board"):
+        left, right = st.columns([1.55, 1], gap="small", vertical_alignment="top")
+        with left:
+            _chart_block(ctx, label, app_cfgs[label], client, trader, price_slot)
+            t_algo, t_log, t_oci = st.tabs(["⚙️ Algorithm", "📋 Activity & P&L", "🧠 Chain intelligence"])
         with t_algo:
             _controls(ctx, trader, client)
         with t_log:
             _activity(trader)
         with t_oci:
-            oci_view.render(ctx)
+            oci_view.render(ctx, auto_refresh=False)
     with right:
-        st.button("▶" if open_ else "◀", key="fo_drawer_btn", on_click=_toggle_drawer, width="stretch",
-                  help="Hide the option chain, positions, orders and funds panel" if open_ else "Open the option chain, positions, orders and funds panel")
-        if open_:
-            _right_panel(ctx, label, app_cfgs[label], client, trader, data_broker)
+        _right_panel(ctx, label, app_cfgs[label], client, trader, data_broker)
     st.caption("Educational tool, not investment advice. Options can lose their entire premium. Backtests of this signal engine have been modest "
                "(roughly 45% win rate), so start in Paper mode and verify the results yourself before using real money.")

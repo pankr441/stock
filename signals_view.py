@@ -24,7 +24,7 @@ from mi_view import _cfg_from_state as _mi_settings
 from risk_management import daily_limit_check, estimate_premium, position_size
 from signal_charts import equity_chart, live_chart, oi_chart, signal_chart
 from tv_chart import render_tv_chart, tv_payload
-from signal_engine import FACTOR_LABEL, FACTORS, generate_signals, prepare
+from signal_engine import FACTOR_LABEL, FACTORS, generate_signals, prepare, strategy_signals
 from signal_explainer import GLOSSARY, explain
 from technical_indicators import indicator_summary
 from track_record import baseline_random, evaluate_records, evaluate_signals
@@ -89,9 +89,11 @@ def _settings(base: AppConfig, as_page: bool = False) -> AppConfig:
             skip_o = _num(c[2], "Skip first (min)", "skipo", bs.avoid_open_minutes, 0, 60, 5)
             skip_c = _num(c[3], "Skip last (min)", "skipc", bs.avoid_close_minutes, 0, 90, 5)
             trig = c[4].checkbox("Require pattern/breakout trigger", bs.require_trigger, key="sg_trig")
-            c = st.columns(2)
+            c = st.columns(3)
             ob = _num(c[0], "RSI overbought", "ob", bs.rsi_overbought, 60.0, 95.0, 1.0)
             os_ = _num(c[1], "RSI oversold", "os", bs.rsi_oversold, 5.0, 40.0, 1.0)
+            strat_w = _num(c[2], "Strategy consensus weight", "stratw", bs.strategy_weight, 0.0, 40.0, 1.0,
+                           "Weight of the 18-strategy consensus in the score (0 = off). Not tuned per instrument.")
         with t_risk:
             c = st.columns(4)
             cap = _num(c[0], f"Capital ({cur})", "cap", br.capital, 1_000.0, 100_000_000.0, 1_000.0)
@@ -145,7 +147,8 @@ def _settings(base: AppConfig, as_page: bool = False) -> AppConfig:
         sr=SRConfig(pw, tol / 100, touches, base.sr.lookback_bars, float(bbuf), hold, base.sr.use_prev_day_levels),
         signal=SignalConfig(weights=weights, strong_threshold=strong, moderate_threshold=moder, min_confirmations=minc,
                             require_trigger=trig, score_margin=margin, cooldown_bars=cool, signal_valid_bars=valid,
-                            rsi_overbought=ob, rsi_oversold=os_, volume_mult=vmult, avoid_open_minutes=skip_o, avoid_close_minutes=skip_c),
+                            rsi_overbought=ob, rsi_oversold=os_, volume_mult=vmult, avoid_open_minutes=skip_o, avoid_close_minutes=skip_c,
+                            strategy_weight=float(strat_w)),
         risk=replace(br, capital=cap, max_risk_pct=mr, daily_loss_limit_pct=dl, max_trades_per_day=mt, sl_atr_mult=slm,
                      t1_r=t1r, t2_r=t2r, lot_size=lot, delta_assumption=dlt, atm_premium_pct=prem,
                      theta_decay_pct_per_hour=theta, min_room_r=room),
@@ -343,7 +346,8 @@ def _live_graph(cfg, pref, interval, view, store) -> None:
                                      help="TradingView style: free crosshair with the exact price on the axis, OHLC readout, last-price tag. "
                                           "Classic keeps the tick trail and 1-minute line.") or "TradingView style"
         c = st.columns(3)
-        speed = c[0].selectbox("Redraw every", [1, 2, 3, 5], format_func=lambda s: f"{s} s", key="sg_live_speed")
+        speed = c[0].selectbox("Redraw every", [5, 10, 15, 30, 60, 0], index=2, format_func=lambda s: f"{s} s" if s else "Off (manual)", key="sg_live_every",
+                               help="How often the page and chart redraw. Longer is calmer and uses less data; Off redraws only when you click something.")
         show_trail = c[1].checkbox("Show tick trail (Classic)", True, key="sg_live_trail")
         trail_min = c[2].selectbox("Trail length", [2, 5, 10, 30], index=1, format_func=lambda m: f"{m} min", key="sg_live_trail_min",
                                    disabled=not show_trail)
@@ -354,7 +358,7 @@ def _live_graph(cfg, pref, interval, view, store) -> None:
         st.caption("The chart updates in place (no page reload); zoom and pan are kept. Signals use completed candles only - "
                    "the live candle is for display.")
 
-    @st.fragment(run_every=f"{speed}s")
+    @st.fragment(run_every=f"{speed}s" if speed else None)
     def body():
         client = _client(cfg)
         try:
@@ -657,6 +661,18 @@ def _dashboard(cfg, pref, interval, refresh, view, store) -> None:
             st.dataframe(dec.factors, hide_index=True, width="stretch")
             st.caption(f"Bullish score {dec.bull_score:.0f} · Bearish score {dec.bear_score:.0f}. Requires ≥ {cfg.signal.min_confirmations} agreeing factors"
                        f"{' incl. a pattern/breakout trigger' if cfg.signal.require_trigger else ''}.")
+
+        with st.expander("Strategy signals (18 strategies: BUY → call, SELL → put)"):
+            strat_df, cons = strategy_signals(a.d, cfg)
+            calls, puts = cfg.data.call_label, cfg.data.put_label
+            st.markdown(f"**{cons['buy']}** strategies say **{calls}** · **{cons['sell']}** say **{puts}** · consensus score **{cons['score']:+.0f}** "
+                        f"({'leaning ' + (calls if cons['bias'] == 'BUY' else puts) if cons['bias'] != 'NONE' else 'no lean'}).")
+            if len(strat_df):
+                st.dataframe(strat_df, hide_index=True, width="stretch")
+            else:
+                st.caption("No strategy fired on the last completed candles.")
+            st.caption("Each strategy is a separate rule set; entry is the signal candle's close, the stop is ATR/structure based and the target is at least 2x the risk. "
+                       "The consensus also feeds the main score as one factor.")
 
         plot(
             signal_chart(a.d, cfg, a.interval_min, a.forming, a.levels, p if md.status != "HISTORICAL" else None,

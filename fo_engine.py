@@ -1,10 +1,10 @@
 """Automated F&O trader: follows the signal engine, places orders through a broker and manages every exit.
 
 * Runs in a background thread (one per server process, see `get_trader` in fo_view.py) so it keeps working while pages reload.
-* PAPER mode simulates fills against live option prices. LIVE mode sends real orders and needs an explicit, typed arming step.
+* PAPER mode simulates fills against live option prices. LIVE mode sends real orders and needs the 4-digit Groww PIN.
 * Buys to open, sells to close - and a sell is always capped at the broker's open quantity (reduce-only), so it can never go short.
 * Hard stops that no setting can switch off: per-order lot ceiling, per-day order ceiling, halt after repeated errors,
-  halt (and square-off) at the daily loss limit, entries only on LIVE (not delayed) data.
+  entries only on LIVE (not delayed) data.
 * Exits are software-managed: if this process stops, open positions are NOT protected. The page says so and offers a square-off.
 """
 import json
@@ -15,12 +15,13 @@ from dataclasses import asdict
 from datetime import datetime
 from pathlib import Path
 
-from fo_algo import (HARD_MAX_LOTS, HARD_MAX_ORDERS_PER_DAY, LIVE_PHRASE, AlgoConfig, DayStats, ManagedPosition, entry_block,
+from fo_algo import (HARD_MAX_LOTS, HARD_MAX_ORDERS_PER_DAY, AlgoConfig, DayStats, ManagedPosition, entry_block,
                      entry_lots, exit_reason, limit_price, new_position, update_trailing)
 import fo_contracts
 from fo_broker import OPEN, GrowwBroker, PaperBroker
 from options_chain import recommend_strike
-from risk_management import leg_charges
+from risk_management import TradePlan, leg_charges
+from signal_engine import strat_cross
 
 _DIR = Path(__file__).parent / "data"
 STATE_FILE, EVENT_FILE = _DIR / "fo_state.json", _DIR / "fo_events.jsonl"
@@ -72,14 +73,13 @@ class AutoTrader:
             return self.data_broker
         return self.paper
 
-    def arm_live(self, phrase: str) -> bool:
-        ok = phrase.strip() == LIVE_PHRASE
+    def arm_live(self, phrase: str = "") -> None:
+        """Turn on real orders. Call only after the Groww PIN has been checked."""
+        del phrase
         with self._state:
-            self.live_armed = ok
-            if ok:
-                self.mode = "LIVE"
-        self.log("warn" if ok else "info", "LIVE trading armed: real orders will be sent" if ok else "Live arming phrase did not match")
-        return ok
+            self.live_armed = True
+            self.mode = "LIVE"
+        self.log("warn", "LIVE trading armed: real orders will be sent")
 
     def set_paper(self) -> None:
         with self._state:
@@ -192,7 +192,6 @@ class AutoTrader:
             except Exception as exc:
                 self.checks[label] = f"Data unavailable: {str(exc)[:80]}"
         self._manage_exits(now, feeds)
-        self._loss_guard(now)
         if self.cfg.auto_entry:
             self._entries(now, feeds)
         if self.mode == "LIVE" and time.monotonic() - self._last_reconcile > 15:
@@ -213,6 +212,21 @@ class AutoTrader:
     def _unrealized(self) -> float:
         return sum((p.last_ltp - p.entry) * p.qty for p in self._open() if p.last_ltp)
 
+    def mark_open(self) -> None:
+        """Write the latest option price onto each open trade so Today's P&L can move."""
+        open_pos = self._open()
+        if not open_pos:
+            return
+        try:
+            broker = self.broker
+            ltps = broker.ltp([p.symbol for p in open_pos]) if broker is not None else {}
+        except Exception:
+            return
+        for p in open_pos:
+            px = ltps.get(p.symbol)
+            if px:
+                p.last_ltp = px
+
     # ------------------------------------------------------------------ exits
     def _manage_exits(self, now: datetime, feeds: dict) -> None:
         open_pos = self._open()
@@ -229,21 +243,13 @@ class AutoTrader:
             if not (p.managed and self.cfg.auto_exit):
                 continue
             a = feeds.get(p.underlying)
-            action = a.decision.action if a is not None else ""
+            hit = self._strat_hit(a) if a is not None else None
+            action = hit[0] if hit else (a.decision.action if a is not None else "")
             stale = p.opened_at[:10] != now.date().isoformat()
             why = "Position carried over from a previous day" if stale else exit_reason(
                 p, ltp, a.price if a is not None else None, action, now, self.cfg)
             if why:
                 self._close(p, why, ltp)
-
-    def _loss_guard(self, now: datetime) -> None:
-        if self.day.halted:
-            return
-        if self.day.realized + self._unrealized() <= -self.cfg.max_daily_loss:
-            self.halt(f"Daily loss limit of ₹{self.cfg.max_daily_loss:,.0f} reached")
-            for p in self._open():
-                if p.managed:
-                    self._close(p, "Daily loss limit", p.last_ltp or p.entry)
 
     def square_off_all(self, reason: str = "Manual square-off") -> int:
         n = 0
@@ -293,73 +299,123 @@ class AutoTrader:
         self._persist()
 
     # ------------------------------------------------------------------ entries
+    def _strat_hit(self, a) -> tuple[str, str, float, int] | None:
+        """A fresh STRAT BUY (call) or STRAT SELL (put) on a recent completed candle. Same cross the chart tags."""
+        d = getattr(a, "d", None)
+        if d is None or "strat_score" not in getattr(d, "columns", []):
+            return None
+        sc = d["strat_score"]
+        if len(sc) < 2:
+            return None
+        for bars_ago in range(self.cfg.max_signal_age_bars + 1):
+            i = len(sc) - 1 - bars_ago
+            if i < 1:
+                break
+            side = strat_cross(float(sc.iloc[i - 1]), float(sc.iloc[i]))
+            if side:
+                return side, f"strat:{sc.index[i]}", abs(float(sc.iloc[i])), bars_ago
+        return None
+
+    def _strat_plan(self, side: str, a) -> TradePlan | None:
+        plan = getattr(a.decision, "plan", None)
+        if plan is not None and plan.direction == side:
+            return plan
+        d = a.d
+        atr = float(d["atr"].iloc[-1]) if "atr" in d.columns else 0.0
+        if not atr or atr != atr or atr <= 0:
+            return None
+        price, sign = float(a.price), 1 if side == "CE" else -1
+        return TradePlan(side, price, price - sign * atr, price + sign * atr, price + sign * 2 * atr, atr)
+
     def _entries(self, now: datetime, feeds: dict) -> None:
         for label in self.cfg.underlyings:
             a = feeds.get(label)
             if a is None:
                 continue
-            dec, app_cfg = a.decision, self.app_cfgs[label]
-            sig_time = str(dec.signal_time) if dec.signal_time is not None else ""
-            plan = dec.plan
-            block = entry_block(self.cfg, self.day, len(self._open()), now, label, dec.action, dec.score, dec.bars_ago, sig_time,
-                                a.price, plan.entry if plan else a.price, plan.atr if plan else 0.0, self._unrealized())
-            if not block and plan is None:
-                block = "Signal has no trade plan"
-            if not block and self.mode == "LIVE" and a.md.status != "LIVE":
-                block = f"Market data is {a.md.status}, not LIVE - no real orders on delayed data"
-            if block:
-                self.checks[label] = block
-                continue
-            if self.cfg.require_chain_confirm:
-                ok, why = self.chain_gate(label, plan.direction) if self.chain_gate else (False, "Option Chain Intelligence is not available")
-                if not ok:
-                    self.checks[label] = why
-                    self.log("info", f"Skipped {label} {plan.direction}: {why}")
-                    continue
-            try:
-                snap = self.chain_fn(label, self.cfg.avoid_expiry_day)
-                rec, msg = recommend_strike(snap, plan.direction, plan, a.price, app_cfg)
-            except Exception as exc:
-                self.checks[label] = f"Options chain unavailable: {str(exc)[:80]}"
-                continue
-            if rec is None:
-                self.checks[label] = msg
-                continue
-            col = f"{plan.direction.lower()}_sym"
-            symbol = snap.df.at[rec.strike, col] if col in snap.df.columns else None
-            if not isinstance(symbol, str) or not symbol:
-                self.checks[label] = "Contract symbol not provided by the chain"
-                continue
-            lot = app_cfg.risk.lot_size
-            fresh = (self.broker.ltp([symbol]) or {}).get(symbol)      # the chain can be delayed; always price the order from a live quote
-            if not fresh:
-                self.checks[label] = f"No live price for {symbol}"
-                continue
-            funds = self.broker.funds().available
-            lots, why = entry_lots(self.cfg, fresh, lot, funds, app_cfg.risk, plan.risk_pts, rec.delta)
-            freeze = fo_contracts.freeze_qty(app_cfg.data.groww_trading_symbol, now.date(), app_cfg.data.groww_exchange)
-            if freeze and lots * lot > freeze:
-                lots = max(freeze // lot, 0)
-            if lots < 1:
-                self.checks[label] = why or "Order size exceeds the exchange limit"
-                continue
-            self.day.traded_signals[label] = sig_time           # one attempt per signal, whatever happens next
-            self.log("info", f"ENTRY {label} {plan.direction}: {symbol} x{lots} lot(s), signal score {dec.score:.0f}, premium ~{fresh:,.2f}")
-            filled, avg = self._execute("BUY", symbol, lots * lot, fresh, urgent=False)
-            if filled <= 0:
-                self.log("warn", f"Entry order for {symbol} did not fill; cancelled")
-                self.checks[label] = "Entry order did not fill"
-                self._persist()
-                continue
-            pos = new_position(self._new_id(), symbol, label, plan.direction, filled, lot, avg, self.cfg, rec.strike, snap.expiry.isoformat(),
-                               plan.stop if self.cfg.exit_on_index_stop else None, sig_time, "algo", True, now.isoformat(timespec="seconds"))
-            pos.last_ltp = avg
-            with self._state:
-                self.positions[pos.id] = pos
-                self.day.trades += 1
-            self.checks[label] = f"Entered {symbol}"
-            self.log("info", f"Bought {filled} {symbol} @ {avg:,.2f}: SL {pos.sl:,.2f}, target {pos.target:,.2f}")
+            hits = []
+            strat = self._strat_hit(a)
+            if strat:
+                side, sig, score, ago = strat
+                plan = self._strat_plan(side, a)
+                if plan is None:
+                    self.checks[label] = "Strategy signal has no price levels"
+                else:
+                    hits.append((side, score, ago, sig, plan, "STRAT BUY" if side == "CE" else "STRAT SELL"))
+            dec = a.decision
+            if dec.action in ("CE", "PE") and dec.plan is not None:
+                sig_time = str(dec.signal_time) if dec.signal_time is not None else ""
+                hits.append((dec.action, dec.score, dec.bars_ago, sig_time, dec.plan, "Signal"))
+            elif dec.action in ("CE", "PE") and not hits:
+                self.checks[label] = "Signal has no trade plan"
+            if not hits and dec.action not in ("CE", "PE"):
+                self.checks[label] = entry_block(self.cfg, self.day, len(self._open()), now, label, dec.action, dec.bars_ago,
+                                                  str(dec.signal_time) if dec.signal_time is not None else "", a.price, a.price, 0.0) or "No signal"
+            for action, score, ago, sig, plan, name in hits:
+                if self._buy_option(now, label, a, action, score, ago, sig, plan, name):
+                    break
+
+    def _buy_option(self, now: datetime, label: str, a, action: str, score: float, bars_ago: int | None, sig_time: str,
+                    plan: TradePlan, name: str) -> bool:
+        """Buy the call (CE) or put (PE). Returns True when a position was opened."""
+        app_cfg = self.app_cfgs[label]
+        block = entry_block(self.cfg, self.day, len(self._open()), now, label, action, bars_ago, sig_time,
+                            a.price, plan.entry, plan.atr)
+        if not block and self.mode == "LIVE" and a.md.status != "LIVE":
+            block = f"Market data is {a.md.status}, not LIVE - no real orders on delayed data"
+        if block:
+            self.checks[label] = block
+            return False
+        if self.cfg.require_chain_confirm:
+            ok, why = self.chain_gate(label, plan.direction) if self.chain_gate else (False, "Option Chain Intelligence is not available")
+            if not ok:
+                self.checks[label] = why
+                self.log("info", f"Skipped {label} {plan.direction}: {why}")
+                return False
+        try:
+            snap = self.chain_fn(label, self.cfg.avoid_expiry_day)
+            rec, msg = recommend_strike(snap, plan.direction, plan, a.price, app_cfg)
+        except Exception as exc:
+            self.checks[label] = f"Options chain unavailable: {str(exc)[:80]}"
+            return False
+        if rec is None:
+            self.checks[label] = msg
+            return False
+        col = f"{plan.direction.lower()}_sym"
+        symbol = snap.df.at[rec.strike, col] if col in snap.df.columns else None
+        if not isinstance(symbol, str) or not symbol:
+            self.checks[label] = "Contract symbol not provided by the chain"
+            return False
+        lot = app_cfg.risk.lot_size
+        fresh = (self.broker.ltp([symbol]) or {}).get(symbol)      # the chain can be delayed; always price the order from a live quote
+        if not fresh:
+            self.checks[label] = f"No live price for {symbol}"
+            return False
+        funds = self.broker.funds().available
+        lots, why = entry_lots(self.cfg, fresh, lot, funds, app_cfg.risk, plan.risk_pts, rec.delta)
+        freeze = fo_contracts.freeze_qty(app_cfg.data.groww_trading_symbol, now.date(), app_cfg.data.groww_exchange)
+        if freeze and lots * lot > freeze:
+            lots = max(freeze // lot, 0)
+        if lots < 1:
+            self.checks[label] = why or "Order size exceeds the exchange limit"
+            return False
+        self.day.traded_signals[label] = sig_time           # one attempt per signal, whatever happens next
+        self.log("info", f"{name} {label}: {symbol} x{lots} lot(s), score {score:.0f}, premium ~{fresh:,.2f}")
+        filled, avg = self._execute("BUY", symbol, lots * lot, fresh, urgent=False)
+        if filled <= 0:
+            self.log("warn", f"Entry order for {symbol} did not fill; cancelled")
+            self.checks[label] = "Entry order did not fill"
             self._persist()
+            return False
+        pos = new_position(self._new_id(), symbol, label, plan.direction, filled, lot, avg, self.cfg, rec.strike, snap.expiry.isoformat(),
+                           plan.stop if self.cfg.exit_on_index_stop else None, sig_time, "algo", True, now.isoformat(timespec="seconds"))
+        pos.last_ltp = avg
+        with self._state:
+            self.positions[pos.id] = pos
+            self.day.trades += 1
+        self.checks[label] = f"Entered {symbol}"
+        self.log("info", f"Bought {filled} {symbol} @ {avg:,.2f}: SL {pos.sl:,.2f}, target {pos.target:,.2f}")
+        self._persist()
+        return True
 
     # ------------------------------------------------------------------ order execution
     def _broker_qty(self, symbol: str) -> int | None:

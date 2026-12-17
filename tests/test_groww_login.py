@@ -75,5 +75,20 @@ class RefreshKeepsLogin(unittest.TestCase):
             auth.assert_not_called()
 
 
+class PinCheck(unittest.TestCase):
+    def tearDown(self):
+        gp._shared().pop("pin_hash", None)
+
+    def test_four_digit_pin(self):
+        gp._shared().pop("pin_hash", None)
+        self.assertFalse(gp.groww_pin_ready())
+        self.assertFalse(gp.save_groww_pin("123"))
+        self.assertTrue(gp.save_groww_pin("2580"))
+        self.assertTrue(gp.verify_groww_pin("2580"))
+        self.assertFalse(gp.verify_groww_pin("2581"))
+        self.assertFalse(gp.verify_groww_pin("258"))
+        self.assertFalse(gp.verify_groww_pin("25801"))
+
+
 if __name__ == "__main__":
     unittest.main()

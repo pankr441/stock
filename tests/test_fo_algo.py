@@ -13,6 +13,7 @@ import fo_contracts
 import options_chain as oc
 from config import AppConfig
 from fo_algo import AlgoConfig, DayStats, entry_block, entry_lots, exit_reason, new_position
+from signal_engine import strat_cross
 from fo_broker import FILLED, REJECTED, PaperBroker
 from fo_engine import AutoTrader
 from options_chain import _finish
@@ -87,20 +88,18 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(exit_reason(self.pos("CE"), 100.0, 25900.0, "", datetime(2026, 12, 14, 15, 16), self.cfg), "Square-off time")
 
     def block(self, day=None, **kw):
-        args = dict(open_count=0, now=NOW, underlying="NIFTY 50", action="CE", score=80.0, bars_ago=0, signal_time="t1",
+        args = dict(open_count=0, now=NOW, underlying="NIFTY 50", action="CE", bars_ago=0, signal_time="t1",
                     index_price=25900.0, signal_entry=25900.0, atr=40.0)
         args.update(kw)
         return entry_block(self.cfg, day or DayStats(), **args)
 
     def test_entry_gates(self):
         self.assertEqual(self.block(), "")
-        self.assertIn("below the minimum", self.block(score=60))
         self.assertIn("too old", self.block(bars_ago=3))
         self.assertIn("too late", self.block(now=datetime(2026, 12, 14, 14, 50)).lower())
         self.assertIn("already acted", self.block(DayStats(traded_signals={"NIFTY 50": "t1"})))
         self.assertIn("maximum", self.block(open_count=1))
-        self.assertIn("Max trades", self.block(DayStats(trades=4)))
-        self.assertIn("Daily loss", self.block(DayStats(realized=-3000)))
+        self.assertEqual(self.block(DayStats(trades=4, realized=-3000)), "")
         self.assertIn("halted", self.block(DayStats(halted=True, halt_reason="x")).lower())
         self.assertIn("too far", self.block(index_price=25900 + 0.6 * 40))
         self.assertIn("Cooling", self.block(DayStats(last_loss_at=datetime(2026, 12, 14, 10, 25).isoformat())))
@@ -157,20 +156,18 @@ class ForbiddenFallbackTests(unittest.TestCase):
 
 
 class PresetAndSummaryTests(unittest.TestCase):
-    def test_each_preset_is_recognised_and_custom_edits_are_not(self):
-        import fo_view
-        from dataclasses import replace
-        for name, vals in fo_view.PRESETS.items():
-            self.assertEqual(fo_view._current_preset(replace(AlgoConfig(), **vals)), name)
-        self.assertEqual(fo_view._current_preset(replace(AlgoConfig(), sl_pct=33.0)), "Custom")
-
     def test_summary_states_the_real_numbers_and_warns_when_nothing_will_trade(self):
         import fo_view
         from dataclasses import replace
-        text = fo_view._summary(replace(AlgoConfig(), sl_pct=20.0, target_pct=0.0, max_daily_loss=2500.0))
+        text = fo_view._summary(replace(AlgoConfig(), sl_pct=20.0, target_pct=0.0, cooldown_min_after_loss=12))
+        self.assertIn("STRAT BUY", text)
+        self.assertIn("BUY CE", text)
+        self.assertIn("STRAT SELL", text)
+        self.assertIn("BUY PE", text)
         self.assertIn("-20%", text)
         self.assertIn("no fixed target", text)
-        self.assertIn("₹2,500", text)
+        self.assertIn("12 min", text)
+        self.assertNotIn("loss limit", text.lower())
         self.assertIn("No index selected", fo_view._summary(replace(AlgoConfig(), underlyings=())))
         self.assertIn("Auto exit is off", fo_view._summary(replace(AlgoConfig(), auto_exit=False)))
 
@@ -219,30 +216,53 @@ class EngineTests(unittest.TestCase):
         self.assertLess(tr.day.realized, 0)
         self.assertEqual(tr.paper.positions(), [])
 
-    def test_daily_loss_limit_halts_and_squares_off(self):
-        tr, prices, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",), max_daily_loss=100.0, auto_exit=False))
+    def test_a_losing_open_position_does_not_halt_the_day(self):
+        tr, prices, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",), auto_exit=False))
         tr.tick()
         sym = next(iter(tr.positions.values())).symbol
-        prices.p[sym] = 100.0                                                                  # open loss ~ 20 pts x 65 > 100
+        prices.p[sym] = 100.0
         tr.tick()
-        self.assertTrue(tr.day.halted)
-        self.assertEqual([p.status for p in tr.positions.values()], ["CLOSED"])
+        self.assertFalse(tr.day.halted)
+        self.assertEqual([p.status for p in tr.positions.values()], ["OPEN"])
 
     def test_live_needs_arming_and_paper_can_trade_on_delayed_data(self):
         tr, _, _ = make_trader(a=signal(status="DELAYED"))
         tr.mode = "LIVE"
         with self.assertRaises(RuntimeError):
             tr.broker
-        self.assertFalse(tr.arm_live("wrong phrase"))
+        self.assertFalse(tr.live_armed)
+        tr.arm_live()
+        self.assertTrue(tr.live_armed)
+        self.assertEqual(tr.mode, "LIVE")
         tr.mode = "PAPER"
         tr.tick()
         self.assertEqual(tr.day.trades, 1)
 
-    def test_weak_or_missing_signal_does_nothing(self):
-        for a in (signal(score=50.0), signal(action="NO TRADE")):
-            tr, _, _ = make_trader(a=a)
+    def test_any_ce_or_pe_buys_and_no_trade_does_nothing(self):
+        tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",)), a=signal(score=1.0))
+        tr.tick()
+        self.assertEqual(len(tr.positions), 1)
+        tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",)), a=signal(action="NO TRADE"))
+        tr.tick()
+        self.assertEqual(tr.positions, {})
+
+    def test_strat_sell_buys_a_put_and_strat_buy_buys_a_call(self):
+        self.assertEqual(strat_cross(10, 60), "CE")
+        self.assertEqual(strat_cross(-10, -60), "PE")
+        self.assertEqual(strat_cross(60, 80), "")          # already tagged, not a new cross
+        self.assertEqual(strat_cross(float("nan"), 80), "")
+        idx = pd.date_range("2026-12-14 10:15", periods=3, freq="5min")
+        for scores, kind in (([0.0, 10.0, -60.0], "PE"), ([0.0, -10.0, 70.0], "CE")):
+            d = pd.DataFrame({"strat_score": scores, "atr": [40.0, 40.0, 40.0]}, index=idx)
+            a = signal(action="NO TRADE")
+            a.d = d
+            tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",), auto_entry=True), a=a)
             tr.tick()
-            self.assertEqual(tr.positions, {})
+            pos = [p for p in tr.positions.values() if p.status == "OPEN"]
+            self.assertEqual(len(pos), 1)
+            self.assertEqual(pos[0].kind, kind)
+            tr.tick()
+            self.assertEqual(tr.day.trades, 1)             # the same tag is not bought again
 
     def test_manual_sell_is_reduce_only(self):
         tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",), auto_entry=False))

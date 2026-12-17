@@ -92,6 +92,57 @@ def _publish(client) -> None:
     _shared().update(client=client, at=datetime.now(_IST).replace(tzinfo=None))
 
 
+_PIN_USER = "live-pin"
+
+
+def _digits(pin: str) -> str:
+    return "".join(ch for ch in (pin or "") if ch.isdigit())
+
+
+def _pin_hash(pin: str) -> str:
+    import hashlib
+    return hashlib.sha256(f"{_SERVICE}:{pin}".encode()).hexdigest()
+
+
+def _stored_pin_hash() -> str:
+    if h := _shared().get("pin_hash"):
+        return str(h)
+    try:
+        import keyring
+        return keyring.get_password(_SERVICE, _PIN_USER) or ""
+    except Exception:
+        return ""
+
+
+def groww_pin_ready() -> bool:
+    """True once a 4-digit Groww PIN has been saved on this computer."""
+    return bool(_stored_pin_hash())
+
+
+def save_groww_pin(pin: str) -> bool:
+    code = _digits(pin)
+    if len(code) != 4:
+        return False
+    h = _pin_hash(code)
+    _shared()["pin_hash"] = h
+    try:
+        import keyring
+        keyring.set_password(_SERVICE, _PIN_USER, h)
+    except Exception:
+        pass
+    return True
+
+
+def verify_groww_pin(pin: str) -> bool:
+    """True when `pin` is the saved 4-digit Groww PIN."""
+    import hmac
+    code = _digits(pin)
+    stored = _stored_pin_hash()
+    if len(code) != 4 or not stored:
+        return False
+    return hmac.compare_digest(stored, _pin_hash(code))
+
+
 def restore_session() -> None:
     """Once per browser session: reuse the server's connected client, else log in from saved credentials."""
     ss = st.session_state
@@ -169,7 +220,6 @@ def _login_form() -> None:
 
 
 def _holdings_view(client) -> None:
-    @st.fragment(run_every="10s")
     def holdings() -> None:
         try:
             df = fetch_holdings(client)

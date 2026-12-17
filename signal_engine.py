@@ -4,6 +4,7 @@ Scores (0-100) measure SETUP STRENGTH under configurable rules - they are not wi
 Everything here is causal: the value on bar t only uses bars <= t, so a signal evaluated on a
 completed candle is identical live and in a backtest.
 """
+import logging
 from dataclasses import dataclass, field
 
 import numpy as np
@@ -11,6 +12,7 @@ import pandas as pd
 
 from candlestick_patterns import active_patterns, detect_patterns, pattern_strength
 from config import AppConfig
+from context_filters import context_veto
 from risk_management import TradePlan, build_trade_plan
 from support_resistance import analyze_sr
 from technical_indicators import compute_indicators
@@ -21,15 +23,52 @@ FACTOR_LABEL = {"vwap": "Price vs VWAP", "ema": "EMA trend", "rsi": "RSI", "macd
 
 
 OPTIONS_LABEL = "Option chain (OI, change in OI, PCR)"
+STRATEGY_LABEL = "Strategy consensus (18 intraday strategies)"
+STRAT_TAG_SCORE = 50.0          # chart tag "STRAT BUY" / "STRAT SELL", and the algo's entry, on the bar that first reaches this
+log = logging.getLogger(__name__)
+
+
+def strat_cross(prev: float, cur: float, level: float = STRAT_TAG_SCORE) -> str:
+    """'CE' when the strategy consensus first reaches +level, 'PE' when it first reaches -level, else ''."""
+    if cur >= level and prev < level:
+        return "CE"
+    if cur <= -level and prev > -level:
+        return "PE"
+    return ""
+
+
+def _strategy_columns(raw: pd.DataFrame, cfg: AppConfig, index: pd.DatetimeIndex) -> pd.DataFrame:
+    """Consensus of the 18 intraday strategies per bar: counts, a -100..+100 score and the bull/bear fractions used as a scoring factor."""
+    from strategies import StrategyConfig, StrategyEngine
+    cols = ["strat_buy_n", "strat_sell_n", "strat_score"]
+    try:
+        o = raw.rename(columns=str.lower)
+        o = o[[c for c in ("open", "high", "low", "close", "volume") if c in o.columns]]
+        eng = StrategyEngine(StrategyConfig(tz=cfg.data.tz, session_open=cfg.data.session_open))
+        cons = eng.consensus_frame(o)
+        cons.index = cons.index.tz_localize(None)
+        out = cons.rename(columns={"buy_count": "strat_buy_n", "sell_count": "strat_sell_n", "consensus_score": "strat_score"})[cols]
+        out = out.reindex(index)
+        if eng.errors:
+            log.warning("strategy errors: %s", eng.errors)
+    except Exception:
+        log.exception("strategy consensus unavailable")
+        out = pd.DataFrame(0.0, index=index, columns=cols)
+    out = out.fillna(0.0)
+    out["strat_bull"] = (out["strat_score"].clip(lower=0) / 100).clip(0, 1)
+    out["strat_bear"] = ((-out["strat_score"]).clip(lower=0) / 100).clip(0, 1)
+    return out
 
 
 def prepare(raw: pd.DataFrame, cfg: AppConfig) -> pd.DataFrame:
-    """OHLCV -> frame with indicators, pattern flags (p_<name>) and S/R state."""
+    """OHLCV -> frame with indicators, pattern flags (p_<name>), S/R state and the strategy-consensus columns."""
     d = compute_indicators(raw, cfg.indicators)
     has_vol = d.attrs.get("has_volume", False)
     pats = detect_patterns(d, d["atr"], cfg.patterns)
     d = d.join(pattern_strength(pats, active_patterns(cfg.patterns))).join(pats.add_prefix("p_"))
     d = d.join(analyze_sr(d, d["atr"], cfg.sr))
+    if cfg.signal.strategy_weight > 0:
+        d = d.join(_strategy_columns(raw, cfg, d.index))
     d.attrs["has_volume"] = has_vol
     return d
 
@@ -134,6 +173,16 @@ def _reversal(d: pd.DataFrame, cfg: AppConfig, sign: int) -> pd.Series:
     return strict.fillna(False)
 
 
+def _veto(d: pd.DataFrame, cfg: AppConfig, other: str) -> pd.Series:
+    """Reason text (empty = none) when an opposing candlestick pattern sits at the entry bar."""
+    s = cfg.signal
+    if not s.block_opposite_pattern:
+        return pd.Series("", index=d.index, dtype=object)
+    opp = d[f"pat_{other}_strength"].fillna(0).rolling(max(1, s.opposite_pattern_bars), min_periods=1).max() > 0
+    msg = f"Recent {'bearish' if other == 'bear' else 'bullish'} candlestick pattern contradicts the signal"
+    return pd.Series(np.where(opp, msg, ""), index=d.index, dtype=object)
+
+
 def score_bars(d: pd.DataFrame, cfg: AppConfig, interval_min: int) -> pd.DataFrame:
     """Add score/confirmation/signal columns for every bar."""
     s = cfg.signal
@@ -144,6 +193,9 @@ def score_bars(d: pd.DataFrame, cfg: AppConfig, interval_min: int) -> pd.DataFra
     has_opt = s.options_weight > 0 and "opt_bull" in d.columns and d["opt_bull"].notna().any()
     if has_opt:
         total_w = total_w + s.options_weight * d["opt_bull"].notna().astype(float)
+    has_strat = s.strategy_weight > 0 and "strat_bull" in d.columns
+    if has_strat:
+        total_w = total_w + s.strategy_weight
     out = d.copy()
     for side in ("bull", "bear"):
         pts = sum(fr[side][f] * s.weights[f] for f in avail)
@@ -153,6 +205,11 @@ def score_bars(d: pd.DataFrame, cfg: AppConfig, interval_min: int) -> pd.DataFra
             pts = pts + opt.fillna(0.0) * s.options_weight
             conf = conf + (opt >= 0.5).astype(int)
             out[f"{side}_f_options"] = opt
+        if has_strat:
+            strat = d[f"strat_{side}"].fillna(0.0)
+            pts = pts + strat * s.strategy_weight
+            conf = conf + (strat >= 0.5).astype(int)
+            out[f"{side}_f_strategies"] = strat
         penal = np.where(d["bb_pct"] >= 1, s.chase_penalty, 1.0) if side == "bull" else np.where(d["bb_pct"] <= 0, s.chase_penalty, 1.0)
         out[f"{side}_score"] = (pts / total_w * 100 * penal).clip(0, 100)
         out[f"{side}_conf"] = conf
@@ -163,12 +220,26 @@ def score_bars(d: pd.DataFrame, cfg: AppConfig, interval_min: int) -> pd.DataFra
     valid = d[["rsi", "atr", "macd_signal", "vwap", f"ema_{cfg.indicators.ema_periods[-1]}", "bb_pct"]].notna().all(axis=1)
     time_ok = _time_ok(d.index, interval_min, cfg)
     out["time_ok"] = time_ok
+    emas = d[[f"ema_{p}" for p in cfg.indicators.ema_periods]]
+    out["chop"] = ((emas.max(axis=1) - emas.min(axis=1)) < s.chop_ema_atr * d["atr"]) if s.chop_filter else False
+    ctx = context_veto(d, cfg, interval_min, {k: fr[k]["breakout"] for k in ("bull", "bear")})
     raw = np.zeros(len(d), dtype=int)
     for sign, side, other in ((1, "bull", "bear"), (-1, "bear", "bull")):
+        pat = _veto(d, cfg, other)
+        veto = pat.where(pat != "", ctx[side])
+        if s.confirm_candle:
+            against = (d["Close"] < d["Open"]) if side == "bull" else (d["Close"] > d["Open"])
+            veto = veto.where(veto != "", pd.Series(np.where(against, "Signal candle closed against the trade (bounce/dip candle)", ""), index=d.index, dtype=object))
+        if s.strategy_veto_score > 0 and "strat_score" in d.columns:
+            opposed = (d["strat_score"] <= -s.strategy_veto_score) if side == "bull" else (d["strat_score"] >= s.strategy_veto_score)
+            veto = veto.where(veto != "", pd.Series(np.where(opposed, "The 18 strategies lean the other way", ""), index=d.index, dtype=object))
+        out[f"{side}_veto"] = veto
         ok = ((out[f"{side}_score"] >= s.moderate_threshold) & (out[f"{side}_conf"] >= s.min_confirmations)
               & (out[f"{side}_score"] - out[f"{other}_score"] >= s.score_margin) & valid & time_ok)
         if s.require_trigger:
             ok &= out[f"{side}_trigger"]
+        ok &= out[f"{side}_veto"] == ""
+        ok &= ~out["chop"]
         if s.reversal_enabled:
             rev = _reversal(d, cfg, sign) & valid & time_ok
             out[f"{side}_reversal"] = rev
@@ -237,6 +308,23 @@ def generate_signals(d: pd.DataFrame, cfg: AppConfig, interval_min: int) -> pd.D
     return out
 
 
+def strategy_signals(d: pd.DataFrame, cfg: AppConfig, active_bars: int | None = None) -> tuple[pd.DataFrame, dict]:
+    """Strategies (strategies/ package) that fired on the last completed bars, as option actions: a BUY is a call, a SELL is a put."""
+    from strategies import StrategyConfig, StrategyEngine
+    cols = ["Time", "Strategy", "Category", "Action", "Entry", "Stop", "Target", "Confidence"]
+    try:
+        o = d[[c for c in ("Open", "High", "Low", "Close", "Volume") if c in d.columns]].rename(columns=str.lower)
+        eng = StrategyEngine(StrategyConfig(tz=cfg.data.tz, session_open=cfg.data.session_open))
+        sig = eng.run(o, cfg.data.name, active_bars or cfg.signal.signal_valid_bars)
+    except Exception:
+        log.exception("strategy signals unavailable")
+        return pd.DataFrame(columns=cols), {"buy": 0, "sell": 0, "score": 0.0, "bias": "NONE"}
+    action = {"BUY": f"BUY {cfg.data.call_label}", "SELL": f"BUY {cfg.data.put_label}"}
+    rows = [{"Time": r.timestamp.strftime("%H:%M"), "Strategy": r.strategy_name, "Category": r.category, "Action": action[r.signal], "Entry": round(r.entry_price, 2),
+             "Stop": round(r.stop_loss, 2), "Target": round(r.take_profit, 2), "Confidence": round(r.confidence, 2)} for r in sig.itertuples()]
+    return pd.DataFrame(rows, columns=cols), sig.attrs["consensus"]
+
+
 def strength_label(score: float, cfg: AppConfig) -> str:
     s = cfg.signal
     return "Strong setup" if score >= s.strong_threshold else "Moderate setup" if score >= s.moderate_threshold else "Weak / no setup"
@@ -272,6 +360,11 @@ def factor_table(row: pd.Series, cfg: AppConfig) -> pd.DataFrame:
         w, ok = cfg.signal.options_weight, pd.notna(row["bull_f_options"])
         rows.append({"Factor": OPTIONS_LABEL, "Weight": w, "Bullish pts": round(row["bull_f_options"] * w, 1) if ok else np.nan,
                      "Bearish pts": round(row["bear_f_options"] * w, 1) if ok else np.nan, "Note": "" if ok else "No live option-chain data for this candle"})
+    if "bull_f_strategies" in row.index:
+        w = cfg.signal.strategy_weight
+        n_buy, n_sell = int(row.get("strat_buy_n", 0)), int(row.get("strat_sell_n", 0))
+        rows.append({"Factor": STRATEGY_LABEL, "Weight": w, "Bullish pts": round(row["bull_f_strategies"] * w, 1),
+                     "Bearish pts": round(row["bear_f_strategies"] * w, 1), "Note": f"{n_buy} strategies say BUY, {n_sell} say SELL"})
     return pd.DataFrame(rows)
 
 
@@ -325,6 +418,10 @@ def evaluate_latest(d: pd.DataFrame, cfg: AppConfig, interval_min: int) -> Decis
         blockers.append(f"Bull ({bull:.0f}) and bear ({bear:.0f}) scores are too close (need a {s.score_margin:.0f}-point gap)")
     if not r["time_ok"]:
         blockers.append("Outside the trading window (opening/closing noise filter)")
+    if r[f"{side}_veto"]:
+        blockers.append(r[f"{side}_veto"])
+    if r["chop"]:
+        blockers.append("Choppy market: EMAs are tangled/flat, trend signals are unreliable")
     if r["raw_action"]:
         blockers.append(r["sig_reject"] or "Setup is already in progress - no fresh entry (avoids duplicate signals)")
     elif r["sig_reject"]:

@@ -90,13 +90,14 @@ class BrokerOrder:
 class GrowwBroker:
     name, is_live = "Groww", True
 
-    def __init__(self, client, exchange: str = "NSE"):
+    def __init__(self, client, exchange: str = "NSE", segment: str | None = None):
         self.client, self.exchange = client, exchange
+        self._segment = segment
         self._seq = itertools.count(1)
 
     @property
     def _seg(self) -> str:
-        return self.client.SEGMENT_FNO
+        return self._segment or self.client.SEGMENT_FNO
 
     def funds(self) -> Funds:
         m = self.client.get_available_margin_details(timeout=10) or {}
@@ -170,11 +171,13 @@ class GrowwBroker:
 
     def place(self, symbol: str, side: str, qty: int, order_type: str, price: float | None = None, product: str = "MIS") -> str:
         c = self.client
+        products = {"NRML": c.PRODUCT_NRML, "CNC": getattr(c, "PRODUCT_CNC", "CNC"), "MIS": c.PRODUCT_MIS}
+        prefix = "eq" if self._seg == getattr(c, "SEGMENT_CASH", "CASH") else "fo"
         resp = c.place_order(
             validity=c.VALIDITY_DAY, exchange=self.exchange, order_type=c.ORDER_TYPE_MARKET if order_type == "MARKET" else c.ORDER_TYPE_LIMIT,
-            product=c.PRODUCT_NRML if product == "NRML" else c.PRODUCT_MIS, quantity=int(qty), segment=self._seg, trading_symbol=symbol,
+            product=products.get(product, c.PRODUCT_MIS), quantity=int(qty), segment=self._seg, trading_symbol=symbol,
             transaction_type=c.TRANSACTION_TYPE_BUY if side == "BUY" else c.TRANSACTION_TYPE_SELL,
-            price=0.0 if order_type == "MARKET" else float(price), order_reference_id=f"fo{int(time.time() * 1000) % 10**11}{next(self._seq) % 1000:03d}",
+            price=0.0 if order_type == "MARKET" else float(price), order_reference_id=f"{prefix}{int(time.time() * 1000) % 10**11}{next(self._seq) % 1000:03d}",
             timeout=15)
         oid = (resp or {}).get("groww_order_id")
         if not oid:

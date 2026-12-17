@@ -10,7 +10,7 @@ import ui_pages as pg
 from data_provider import market_open
 from markets import MARKETS, build_config
 from ui_context import build_context, choose_instrument, quick_settings
-from ui_kit import esc, inject_css, md, nav_group, theme_sync, theme_toggle
+from ui_kit import esc, inject_css, md, theme_sync, theme_toggle
 
 st.set_page_config(page_title="Market Signals", page_icon=":material/candlestick_chart:", layout="wide", initial_sidebar_state="expanded")
 inject_css()
@@ -27,7 +27,7 @@ _LOGO = ('<svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M
 def build_pages(market_key: str) -> dict[str, list]:
     P = lambda fn, title, icon, path, **kw: st.Page(fn, title=title, icon=f":material/{icon}:", url_path=path, **kw)
     return {
-        "Trade": [P(pg.fo_trading, "F&O Trading", "bolt", "fo-trading")] if market_key == "IN" and MARKETS[market_key].has_groww else [],
+        "Trade": [P(pg.stocks, "Stocks", "candlestick_chart", "stocks"), P(pg.fo_trading, "F&O Trading", "bolt", "fo-trading")] if market_key == "IN" and MARKETS[market_key].has_groww else [],
         "Market": [P(pg.home, "Live Signal", "sensors", "live-signal", default=True)]
                   + ([P(pg.market_intel, "Market Overview", "hub", "market-intelligence"), P(pg.option_chain_intel, "Option Chain Intelligence", "query_stats", "option-chain-intelligence"),
                       P(pg.benchmark, "Quick Checklist", "checklist", "benchmark-call-put")]
@@ -39,27 +39,6 @@ def build_pages(market_key: str) -> dict[str, list]:
         "Account": ([P(pg.holdings, "My Holdings", "account_balance_wallet", "holdings")] if MARKETS[market_key].has_groww else [])
                    + [P(pg.settings, "Settings", "tune", "settings"), P(pg.help_page, "Help", "help", "help")],
     }
-
-
-# One plain-English line under each menu item.
-NAV_HINT = {
-    "fo-trading": "Groww F&O account, option chain, auto-trading algo",
-    "live-signal": "Buy a Call or Put right now?",
-    "market-intelligence": "World markets, FII/DII, news: where may Nifty go?",
-    "option-chain-intelligence": "Live NIFTY option chain: Call, Put or no trade?",
-    "benchmark-call-put": "Simple checklist: gap, trend, VWAP... gives Call or Put",
-    "tomorrow": "Will the market close up or down tomorrow?",
-    "track-record": "How many past signals won or lost",
-    "watchlist": "Charts of many stocks together",
-    "options-chain": "Call and Put prices for every strike",
-    "indicators": "The chart readings behind the signal",
-    "trader-details": "All the numbers behind the signal",
-    "paper-trades": "Trade with pretend money. No real orders",
-    "backtest": "Would these rules have worked in the past?",
-    "holdings": "Your Groww shares, live",
-    "settings": "Change the rules (optional)",
-    "help": "Start here",
-}
 
 
 def context_card(market, underlying) -> None:
@@ -91,20 +70,22 @@ with st.sidebar:
     context_card(market, underlying)
 
     groups = build_pages(market_key)
-    current = st.navigation([p for g in groups.values() for p in g], position="hidden")
-    active = next(p.url_path for g in groups.values() for p in g if p is current)
-    theme_sync(["/"] + [f"/{p.url_path}" for g in groups.values() for p in g if p.url_path])
+    pages = [p for g in groups.values() for p in g]
+    current = st.navigation(pages, position="hidden")
+    active = next(p.url_path for p in pages if p is current)
+    theme_sync(["/"] + [f"/{p.url_path}" for p in pages if p.url_path])
     # Highlight the open page (page links expose no "current" attribute, so each link sits in a keyed container).
     md(f'<style>.st-key-nav_{active} [data-testid="stPageLink-NavLink"]{{background:rgba(59,130,246,.15);border-left-color:#3b82f6;'
        f'color:var(--txt)!important}}.st-key-nav_{active} [data-testid="stPageLink-NavLink"] p{{font-weight:700}}</style>')
-    for title, pages in groups.items():
-        if not pages:
-            continue
-        nav_group(title)
-        for p in pages:
-            with st.container(key=f"nav_{p.url_path}"):
+    primary = [p for p in pages if (p.url_path or "live-signal") in ("stocks", "fo-trading", "live-signal")]
+    rest = [p for p in pages if p not in primary]
+    for p in primary:
+        with st.container(key=f"nav_{p.url_path}"):
+            st.page_link(p, label=p.title, icon=p.icon)
+    if rest:
+        with st.expander("More tools"):
+            for p in rest:
                 st.page_link(p, label=p.title, icon=p.icon)
-                md(f'<div class="navhint">{esc(NAV_HINT.get(p.url_path or "live-signal", ""))}</div>')
 
     st.markdown("<div style='height:.4rem'></div>", unsafe_allow_html=True)
     theme_toggle()
@@ -113,7 +94,7 @@ with st.sidebar:
         groww_panel.render_sidebar()
     md(f'<div class="foot">Educational use only - not investment advice'
        f'{" and not SEBI-registered advice" if market_key == "IN" else ""}. Signals and predictions can be wrong. '
-       'Real orders are sent only from the F&O Trading page, and only after you arm Live mode.</div>')
+       'Real orders are sent from Stocks, and from F&O Trading after you arm Live mode.</div>')
 
 st.session_state["_ctx"] = build_context(market_key, underlying, interval, pref, refresh, view)
 current.run()

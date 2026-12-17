@@ -10,7 +10,6 @@ from config import RiskConfig
 
 HARD_MAX_LOTS = 20            # absolute ceiling per order, whatever the settings say
 HARD_MAX_ORDERS_PER_DAY = 60  # runaway-protection: the engine halts if it ever gets this far
-LIVE_PHRASE = "ENABLE LIVE TRADING"
 
 
 @dataclass(frozen=True)
@@ -25,7 +24,6 @@ class AlgoConfig:
     max_lots: int = 2
     max_open_positions: int = 1
     # --- entry filters
-    min_score: float = 70.0
     max_signal_age_bars: int = 1       # a signal older than this many completed candles is ignored
     max_chase_atr: float = 0.5         # skip if the index already ran this many ATR past the signal price
     require_chain_confirm: bool = False  # NIFTY only: also need Option Chain Intelligence to give the same direction
@@ -41,8 +39,6 @@ class AlgoConfig:
     exit_on_opposite: bool = True      # close when the engine flips to the opposite signal
     exit_on_index_stop: bool = True    # close when the index crosses the signal's stop-loss level
     # --- account limits
-    max_daily_loss: float = 3000.0     # rupees (realised + open); reached -> square off and stop for the day
-    max_trades_per_day: int = 4
     cooldown_min_after_loss: int = 10
     # --- order handling
     limit_buffer_pct: float = 0.5      # limit price this far through the market so it fills
@@ -136,9 +132,8 @@ def exit_reason(pos: ManagedPosition, ltp: float, index_price: float | None, sig
     return ""
 
 
-def entry_block(cfg: AlgoConfig, day: DayStats, open_count: int, now: datetime, underlying: str, action: str, score: float,
-                bars_ago: int | None, signal_time: str, index_price: float, signal_entry: float, atr: float,
-                unrealized: float = 0.0) -> str:
+def entry_block(cfg: AlgoConfig, day: DayStats, open_count: int, now: datetime, underlying: str, action: str,
+                bars_ago: int | None, signal_time: str, index_price: float, signal_entry: float, atr: float) -> str:
     """Reason a fresh signal must NOT be traded ('' = go)."""
     if day.halted:
         return f"Trading halted: {day.halt_reason}"
@@ -146,18 +141,12 @@ def entry_block(cfg: AlgoConfig, day: DayStats, open_count: int, now: datetime, 
         return "No signal"
     if past(now, cfg.no_entry_after):
         return "Too late in the session for new entries"
-    if score < cfg.min_score:
-        return f"Signal score {score:.0f} is below the minimum {cfg.min_score:.0f}"
     if bars_ago is None or bars_ago > cfg.max_signal_age_bars:
         return "Signal is too old"
     if day.traded_signals.get(underlying) == signal_time:
         return "This signal was already acted on"
     if open_count >= cfg.max_open_positions:
         return f"Already at the maximum of {cfg.max_open_positions} open position(s)"
-    if day.trades >= cfg.max_trades_per_day:
-        return f"Max trades per day ({cfg.max_trades_per_day}) reached"
-    if day.realized + unrealized <= -cfg.max_daily_loss:
-        return "Daily loss limit reached"
     if day.last_loss_at:
         waited = (now - datetime.fromisoformat(day.last_loss_at)).total_seconds() / 60
         if waited < cfg.cooldown_min_after_loss:
