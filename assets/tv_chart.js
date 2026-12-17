@@ -3,6 +3,7 @@
 // refresh only swaps data: zoom, pan and the crosshair are kept and nothing flickers.
 const C = () => window.LightweightCharts;
 const UP = "#22c55e", DN = "#ef4444";
+const CALL = "#00b386", PUT = "#eb5b3c";   // one colour for a call, one for a put — same as the strategy tags
 // Colours that the canvas chart needs as real values come from the CSS variables in ui_kit.py, so they follow the light / dark theme.
 const cv = (name, fallback) => getComputedStyle(document.documentElement).getPropertyValue(name).trim() || fallback;
 const pal = () => ({ BG: cv("--bg", "#0b0e14"), GRID: cv("--grid", "#141a26"), LINE: cv("--line", "#1e2533"), LINE2: cv("--line2", "#2a3345"), TXT: cv("--mut", "#9aa4b6") });
@@ -145,14 +146,17 @@ function build(root, data) {
     if (inf) {
       const box = el("div", "white-space:nowrap;font-size:11.5px");
       if (inf.sig) {
-        const [side, sc, e, sl, t1, t2] = inf.sig, c = side === "CE" ? UP : DN;
+        const [side, sc, e, sl, t1, t2] = inf.sig, c = side === "CE" ? CALL : PUT;
         box.append(el("span", `margin-right:12px;color:${c};font-weight:700`, `BUY ${side === "CE" ? "CALL" : "PUT"} score ${sc}`),
                    el("span", "margin-right:12px;color:var(--txt2)", `Entry ${price(e)} · SL ${price(sl)} · T1 ${price(t1)} · T2 ${price(t2)}`));
       }
       for (const [name, bull] of inf.pat || []) box.append(el("span", `margin-right:10px;color:${bull ? UP : DN}`, `${bull ? "▲" : "▼"} ${name}`));
       if (inf.strat) {
         const [nb, ns, sc] = inf.strat;
-        box.append(el("span", `margin-left:4px;color:${sc > 0 ? UP : sc < 0 ? DN : "var(--txt2)"};font-weight:600`, `Strategies: ${nb} BUY · ${ns} SELL (consensus ${sc > 0 ? "+" : ""}${sc})`));
+        box.append(el("span", `margin-left:4px;color:${CALL};font-weight:600`, `${nb} BUY`),
+                   el("span", "color:var(--txt2)", " · "),
+                   el("span", `color:${PUT};font-weight:600`, `${ns} SELL`),
+                   el("span", "color:var(--txt2)", ` (consensus ${sc > 0 ? "+" : ""}${sc})`));
       }
       legend.append(box);
     }
@@ -190,45 +194,67 @@ function build(root, data) {
   foot.append(el("div", "flex:1"));
   foot.append(el("span", "font-size:11px;color:var(--dim)", "Wheel = zoom · drag = pan · drag a price/time axis to stretch · double-click an axis to reset"));
 
-  // Name labels are re-laid-out whenever the view moves (pan / zoom / axis stretch), which has no single event, so watch for a change each frame.
-  let lastSig = "";
+  armLabels(st);
+  return st;
+}
+
+// Keep STRAT BUY / STRAT SELL (and pattern names) on their candles while the chart moves.
+// A refresh used to detach the chart for a moment; the old watcher stopped and the tags were never drawn again.
+function armLabels(st) {
+  if (st.watchOn) return;
+  st.watchOn = true;
+  let gone = 0, lastSig = "";
   const watch = () => {
-    if (!host.isConnected) return;
-    const r = ts.getVisibleLogicalRange(), b = st.lastBar;
-    const sig = [r && r.from, r && r.to, area.clientWidth, area.clientHeight, b && candle.priceToCoordinate(b.high), b && candle.priceToCoordinate(b.low),
-                 st.n, st.data.labels ? st.data.labels.length : 0].join("|");
+    if (!st.watchOn) return;
+    if (!st.host.isConnected) {
+      if (++gone > 120) { st.watchOn = false; return; }
+      requestAnimationFrame(watch);
+      return;
+    }
+    gone = 0;
+    const ts = st.chart.timeScale(), r = ts.getVisibleLogicalRange(), b = st.lastBar;
+    const sig = [r && r.from, r && r.to, st.area.clientWidth, st.area.clientHeight,
+                 b && st.candle.priceToCoordinate(b.high), b && st.candle.priceToCoordinate(b.low),
+                 st.n, st.data && st.data.labels ? st.data.labels.length : 0].join("|");
     if (sig !== lastSig) { lastSig = sig; drawLabels(st); }
     requestAnimationFrame(watch);
   };
   requestAnimationFrame(watch);
-  return st;
 }
 
 // Candlestick-pattern names and strategy BUY / SELL tags drawn next to their candle. Each takes the first free spot above / below the candle,
 // and the space around the BUY CE / BUY PE arrows is kept free, so nothing overlaps; a label that finds no free spot is left out.
 function drawLabels(st) {
   const d = st.data, over = st.over, ts = st.chart.timeScale();
-  over.textContent = "";
-  if (!d.labels || !d.labels.length || !st.barMap) return;
+  if (!d || !d.labels || !d.labels.length || !st.barMap) { over.textContent = ""; return; }
   const W = st.area.clientWidth - 72;
   let H = st.area.clientHeight * 0.6;
   try { H = st.chart.paneSize(0).height; } catch (e) { /* older builds: keep the estimate */ }
   const LH = 15, ROWS = 7;
   const items = [];
+  let waiting = false;
   for (const lb of d.labels) {
-    const x = ts.timeToCoordinate(lb.t), bar = st.barMap.get(lb.t);
-    if (x === null || x === undefined || !bar || x < -30 || x > W + 30) continue;
+    const bar = st.barMap.get(lb.t) || st.barMap.get(Number(lb.t));
+    if (!bar) continue;
+    const x = ts.timeToCoordinate(lb.t);
+    if (x === null || x === undefined) { waiting = true; continue; }
+    if (x < -30 || x > W + 30) continue;
     const y = st.candle.priceToCoordinate(lb.side === "up" ? bar[1] : bar[2]);
-    if (y === null || y === undefined) continue;
+    if (y === null || y === undefined) { waiting = true; continue; }
     const text = lb.kind === "pat" ? `● ${lb.text}` : lb.text;
     items.push({ lb, x, y, text, w: measureText(text, lb.kind === "strat") + 14 });
   }
-  items.sort((a, b) => (a.x - b.x) || (a.lb.kind < b.lb.kind ? -1 : 1));
+  // The chart has not laid out yet. Leave the tags that are already on screen.
+  if (!items.length && waiting) return;
+  over.textContent = "";
+  if (!items.length) return;
+  const rank = (lb) => (lb.kind === "strat" ? 0 : 1);
+  items.sort((a, b) => (a.x - b.x) || (rank(a.lb) - rank(b.lb)));
   const placed = [];                                          // rectangles already taken: [left, top, right, bottom]
   const lg = st.legend;                                       // keep the OHLC / indicator header readable
   if (lg && lg.offsetWidth) placed.push([0, 0, lg.offsetLeft + lg.offsetWidth + 8, lg.offsetTop + lg.offsetHeight + 4]);
   const taken = (l, t, r, b) => placed.some(([pl, pt, pr, pb]) => l - 3 < pr && r + 3 > pl && t - 1 < pb && b + 1 > pt);
-  for (const m of d.markers) {                                // keep the BUY arrows (and their text) clear
+  for (const m of d.markers || []) {                         // keep the BUY arrows (and their text) clear
     if (!m.text.startsWith("BUY ")) continue;
     const x = ts.timeToCoordinate(m.t), bar = st.barMap.get(m.t);
     if (x === null || x === undefined || !bar) continue;
@@ -251,10 +277,11 @@ function drawLabels(st) {
     if (top === null) continue;                               // no free space: leave this label out rather than overlap
     placed.push([l, top, r, top + LH - 2]);
     const strat = it.lb.kind === "strat";
+    const col = it.lb.color;
     over.append(el("div", `position:absolute;left:${l}px;top:${top}px;height:${LH - 2}px;line-height:${LH - 2}px;padding:0 5px;border-radius:3px;white-space:nowrap;` +
-      `font:${strat ? 700 : 600} 10.5px ${FONT};color:${it.lb.color};` +
-      (strat ? `background:${it.lb.color === UP ? "rgba(34,197,94,.16)" : "rgba(239,68,68,.16)"};border:1px solid ${it.lb.color}55;`
-             : "text-shadow:0 0 3px var(--bg),0 0 3px var(--bg);"), it.text));
+      `font:${strat ? 700 : 600} 10.5px ${FONT};` +
+      (strat ? `color:#fff;background:${col};`
+             : `color:${col};text-shadow:0 0 3px var(--bg),0 0 3px var(--bg);`), it.text));
   }
 }
 
@@ -326,12 +353,14 @@ function update(st, data, firstBuild) {
     ts.setVisibleLogicalRange({ from: before.from + d, to: before.to + d });
   }
   st.draw(null);
+  drawLabels(st);
 }
 
 export default function (component) {
   const { data, parentElement } = component;
   let st = parentElement.__tv;
   if (st && (!st.host.isConnected || st.sig !== data.sig)) {
+    st.watchOn = false;
     if (st.quoteTimer) { clearInterval(st.quoteTimer); st.quoteTimer = null; }
     try { st.chart.remove(); } catch (e) { /* already gone */ }
     st.host.remove();
@@ -340,13 +369,15 @@ export default function (component) {
   const first = !st;
   if (first) st = parentElement.__tv = build(parentElement, data);
   const last = (data.candles || [])[data.candles.length - 1] || [];
-  const dataSig = data.candles.length + "|" + last.join(",") + "|" + (data.markers || []).length;
+  const dataSig = data.candles.length + "|" + last.join(",") + "|" + (data.markers || []).length + "|" + ((data.labels || []).length);
   if (first || st.dataSig !== dataSig) {
     st.dataSig = dataSig;
     update(st, data, first);
   } else {
     st.data = data;
+    drawLabels(st);
   }
+  armLabels(st);
   if (!st.quoteTimer) {
     st.quoteTimer = setInterval(() => {
       // A Streamlit rerun (the P&L card, for example) can detach this node for a moment.

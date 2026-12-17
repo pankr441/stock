@@ -24,7 +24,7 @@ FACTOR_LABEL = {"vwap": "Price vs VWAP", "ema": "EMA trend", "rsi": "RSI", "macd
 
 OPTIONS_LABEL = "Option chain (OI, change in OI, PCR)"
 STRATEGY_LABEL = "Strategy consensus (18 intraday strategies)"
-STRAT_TAG_SCORE = 50.0          # chart tag "STRAT BUY" / "STRAT SELL", and the algo's entry, on the bar that first reaches this
+STRAT_TAG_SCORE = 15.0          # one strategy (base confidence ~17) is enough. Waiting for 50 printed the tag after the move had turned.
 log = logging.getLogger(__name__)
 
 

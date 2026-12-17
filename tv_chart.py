@@ -3,6 +3,7 @@
 Python only prepares data; `assets/tv_chart.js` draws it. Compared with the Plotly chart this gives a free-moving
 crosshair with the exact price shown on the axis, an OHLC readout, a coloured last-price tag, and in-place updates.
 """
+import json
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -16,7 +17,9 @@ from risk_management import TradePlan
 from signal_engine import STRAT_TAG_SCORE
 
 _ASSETS = Path(__file__).parent / "assets"
+_TAG_FILE = Path(__file__).parent / "data" / "strat_tags.json"
 UP, DOWN = "#22c55e", "#ef4444"
+CALL, PUT = "#00b386", "#eb5b3c"          # same colours as the call and put cards, so one side is one colour
 EMA_COLORS = ["#f5b942", "#38bdf8", "#a78bfa", "#8d6e63"]
 MAX_BARS = 450
 MAX_MINUTES = 1125                  # about three sessions of 1-minute bars (older bars fall back to the candle's own values)
@@ -41,6 +44,59 @@ def _renderer():
 def _secs(idx: pd.DatetimeIndex) -> list[int]:
     """Exchange wall-clock time as epoch seconds (the chart prints them as-is, so the axis shows exchange time)."""
     return pd.DatetimeIndex(idx).as_unit("s").asi8.tolist()
+
+
+def keep_strat_labels(saved: dict, fresh: list[dict]) -> dict:
+    """Union of tags already shown and tags found now. A later score change must not delete one."""
+    out = {int(k): dict(v) for k, v in saved.items()}
+    for lb in fresh:
+        out[int(lb["t"])] = dict(lb)
+    return out
+
+
+def _side_n(text: str) -> tuple[str, int]:
+    raw = str(text).upper().split()
+    side = "BUY" if "BUY" in raw else "SELL"
+    n = int(raw[-1]) if raw and raw[-1].isdigit() else 1
+    return side, n
+
+
+def chart_calls(labels: list[dict], interval_min: int) -> list[dict]:
+    """One chip each time the call flips. The number is how many strategies agree, and a repeat keeps the higher count."""
+    gap = max(int(interval_min), 1) * 60 * 12
+    out, last_side, last_t = [], None, None
+    for lb in sorted((dict(x) for x in labels), key=lambda x: int(x["t"])):
+        side, n = _side_n(lb.get("text", ""))
+        t = int(lb["t"])
+        if side == last_side and last_t is not None and t - last_t <= gap:
+            shown = _side_n(out[-1]["text"])[1]
+            if n > shown:
+                out[-1]["text"] = f"{side} {n}"
+            continue
+        last_side, last_t = side, t
+        lb["text"] = f"{side} {n}"
+        lb["color"] = CALL if side == "BUY" else PUT
+        out.append(lb)
+    return out
+
+
+def _stick_strat_labels(chart_key: str, fresh: list[dict]) -> list[dict]:
+    try:
+        book = json.loads(_TAG_FILE.read_text(encoding="utf-8")) if _TAG_FILE.exists() else {}
+    except (OSError, ValueError):
+        book = {}
+    if not isinstance(book, dict):
+        book = {}
+    saved = book.get(chart_key) if isinstance(book.get(chart_key), dict) else {}
+    kept = keep_strat_labels(saved, fresh)
+    if kept != {int(k): v for k, v in saved.items()}:
+        book[chart_key] = {str(k): v for k, v in kept.items()}
+        try:
+            _TAG_FILE.parent.mkdir(exist_ok=True)
+            _TAG_FILE.write_text(json.dumps(book), encoding="utf-8")
+        except OSError:
+            pass
+    return list(kept.values())
 
 
 def _points(index: pd.DatetimeIndex, values: pd.Series, nd: int = 4) -> list[list]:
@@ -73,7 +129,7 @@ def tv_payload(d: pd.DataFrame, extra: pd.DataFrame | None, cfg: AppConfig, inte
     markers = []
     src = marker_df if marker_df is not None else v
     sg = src[src["signal"] != ""]
-    for side, shape, col, pos, label in (("CE", "arrowUp", "#00e676", "belowBar", cfg.data.call_label), ("PE", "arrowDown", "#ff1744", "aboveBar", cfg.data.put_label)):
+    for side, shape, col, pos, label in (("CE", "arrowUp", CALL, "belowBar", cfg.data.call_label), ("PE", "arrowDown", PUT, "aboveBar", cfg.data.put_label)):
         s = sg[sg["signal"] == side]
         if marker_df is None:
             times, scores = _secs(s.index), s["sig_score"].tolist()
@@ -100,14 +156,18 @@ def tv_payload(d: pd.DataFrame, extra: pd.DataFrame | None, cfg: AppConfig, inte
     markers.sort(key=lambda m: m["t"])
 
     # Strategy consensus: a "STRAT BUY n" / "STRAT SELL n" tag where n strategies agree and the consensus first reaches +/- STRAT_TAG_SCORE.
-    # The counts also show on hover.
+    # Once a tag has been shown on a candle it stays there, even if a later refresh no longer calls that candle the crossing bar.
     if marker_df is None and "strat_score" in src:
         sc = src["strat_score"].fillna(0.0)
-        for side, hit, tag, color, where in (("buy", (sc >= STRAT_TAG_SCORE) & (sc.shift(1) < STRAT_TAG_SCORE), "STRAT BUY", UP, "dn"),
-                                             ("sell", (sc <= -STRAT_TAG_SCORE) & (sc.shift(1) > -STRAT_TAG_SCORE), "STRAT SELL", DOWN, "up")):
+        fresh = []
+        for side, hit, tag, color, where in (("buy", (sc >= STRAT_TAG_SCORE) & (sc.shift(1) < STRAT_TAG_SCORE), "STRAT BUY", CALL, "dn"),
+                                             ("sell", (sc <= -STRAT_TAG_SCORE) & (sc.shift(1) > -STRAT_TAG_SCORE), "STRAT SELL", PUT, "up")):
             sel = src[hit.to_numpy()]
             for t, n in zip(_secs(sel.index), sel[f"strat_{side}_n"]):
-                labels.append(dict(t=t, side=where, text=f"{tag} {int(n)}", color=color, kind="strat"))
+                fresh.append(dict(t=int(t), side=where, text=f"{tag} {int(n)}", color=color, kind="strat"))
+        on_chart = set(_secs(ohlc.index))
+        stuck = [lb for lb in _stick_strat_labels(f"{cfg.data.market}|{cfg.data.name}|{interval_min}", fresh) if int(lb["t"]) in on_chart]
+        labels.extend(chart_calls(stuck, interval_min))
         has = src[(src["strat_buy_n"] > 0) | (src["strat_sell_n"] > 0)]
         for t, b, s_, sc_ in zip(_secs(has.index), has["strat_buy_n"], has["strat_sell_n"], has["strat_score"]):
             info.setdefault(t, {})["strat"] = [int(b), int(s_), round(float(sc_), 0)]

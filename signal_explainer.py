@@ -158,6 +158,6 @@ GLOSSARY = """
 - **Strike** - the price level the option is based on. **ATM** = near today's price, **ITM** = already profitable, **OTM** = needs a bigger move.
 - **VWAP** - the day's volume-weighted average price. Price above it is a bullish sign, below it a bearish sign.
 - **RSI** - a momentum meter from 0 to 100 (above 50 = buyers stronger, below 50 = sellers stronger).
-- **Strength score (0-100)** - how many signs agree. 80+ strong, 65-79 moderate, under 65 = no trade. It is **not** a chance of winning.
+- **Strength score (0-100)** - how many signs agree. 80+ strong, 60-79 moderate, under 60 = no trade. It is **not** a chance of winning.
 - **Lot / contract** - the minimum size you can trade. The app sizes it so a stop-loss hit costs no more than your risk limit.
 """

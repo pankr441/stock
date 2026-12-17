@@ -208,10 +208,21 @@ def _cfg_for(ctx, label: str):
     return replace(base, signal=c.signal, indicators=c.indicators, patterns=c.patterns, sr=c.sr, risk=risk, costs=c.costs)
 
 
+def _entered(name: str, when_empty):
+    """A blank algo field. `when_empty` is what the engine uses until the user types a number."""
+    value = st.session_state.get(f"fo_in_{name}")
+    return when_empty if value is None or value == "" else value
+
+
 def _algo_cfg(ctx) -> AlgoConfig:
     ss = st.session_state
     names = {f.name for f in fields(AlgoConfig)} - {"underlyings", "interval", "no_entry_after", "square_off", "product", "pref", "poll_s"}
     vals = {n: ss.get(f"fo_{n}", getattr(_D, n)) for n in names}
+    vals.update({n: bool(ss.get(f"fo_on_{n}", False)) for n in _OFF_UNLESS_ON})
+    vals.update(lots=_entered("lots", 2), max_lots=_entered("max_lots", HARD_MAX_LOTS),
+                max_open_positions=_entered("max_open_positions", 10), sl_pct=_entered("sl_pct", 0.0),
+                target_pct=_entered("target_pct", 0.0), trail_activate_pct=_entered("trail_activate_pct", 0.0),
+                trail_pct=_entered("trail_pct", 0.0), cooldown_min_after_loss=_entered("cooldown_min_after_loss", 0))
     chosen = [x for x in (ss.get("fo_underlyings") or ["NIFTY 50"]) if x in set(_choice_labels())]
     return replace(_D, underlyings=tuple(chosen), interval=ctx.interval, pref=ctx.pref, **vals)
 
@@ -238,9 +249,11 @@ def _strat_line(a) -> str:
         return ""
     side = strat_cross(float(d["strat_score"].iloc[-2]), float(d["strat_score"].iloc[-1]))
     if side == "CE":
-        return "STRAT BUY on this candle: the algo buys a call.<br>"
+        n = int(d["strat_buy_n"].iloc[-1]) if "strat_buy_n" in d.columns else 0
+        return f"BUY {n} on this candle: {n} strategies agree. Buy a call.<br>"
     if side == "PE":
-        return "STRAT SELL on this candle: the algo buys a put.<br>"
+        n = int(d["strat_sell_n"].iloc[-1]) if "strat_sell_n" in d.columns else 0
+        return f"SELL {n} on this candle: {n} strategies agree. Buy a put.<br>"
     return ""
 
 
@@ -326,14 +339,21 @@ def _summary(a: AlgoConfig) -> str:
     if not a.underlyings:
         return "**No index selected.** Pick at least one index to let the algo trade."
     idx = ", ".join(a.underlyings)
-    buy = (f"Buys a **CALL** the moment **STRAT BUY** or **BUY CE** appears on {idx}, "
-           f"and a **PUT** the moment **STRAT SELL** or **BUY PE** appears. "
-           f"**{a.lots} lot(s)** at a time (up to {a.max_lots}), at most **{a.max_open_positions}** open position(s)."
-           if a.auto_entry else "**Auto entry is off** - it will not open trades; you place them yourself.")
+    if a.auto_entry:
+        size = f"**{a.lots} lot(s)** at a time" if a.lots else "no lot size until you enter one"
+        cap = f" (up to {a.max_lots})" if 0 < a.max_lots < HARD_MAX_LOTS else ""
+        opens = f", at most **{a.max_open_positions}** open position(s)" if a.max_open_positions else ""
+        buy = (f"On a **BUY** it buys a **CALL**. Another **BUY** buys another call and does not sell the one already open. "
+               f"A **SELL** sells the open calls and buys a **PUT**. Another **SELL** buys another put. "
+               f"The next **BUY** sells those puts and buys a call. "
+               f"Only the **BUY** and **SELL** tags on {idx} are used. **BUY CE** and **BUY PE** are ignored. {size}{cap}{opens}.")
+    else:
+        buy = "**Auto entry is off** - it will not open trades; you place them yourself."
     exits = []
     if a.auto_exit:
-        exits.append(f"stop-loss at **-{a.sl_pct:.0f}%** of the premium paid" + (f", target at **+{a.target_pct:.0f}%**" if a.target_pct else ", no fixed target"))
-        if a.use_trailing:
+        stop = f"stop-loss at **-{a.sl_pct:.0f}%** of the premium paid" if a.sl_pct else "no stop-loss until you enter one"
+        exits.append(stop + (f", target at **+{a.target_pct:.0f}%**" if a.target_pct else ", no fixed target"))
+        if a.use_trailing and a.trail_activate_pct > 0 and a.trail_pct > 0:
             exits.append(f"once up **{a.trail_activate_pct:.0f}%** it trails the stop **{a.trail_pct:.0f}%** below the highest price")
         if a.exit_on_opposite:
             exits.append("exits if the signal flips direction")
@@ -349,6 +369,15 @@ def _summary(a: AlgoConfig) -> str:
 
 
 _SETTINGS_SKIP = {"underlyings", "interval", "no_entry_after", "square_off", "product", "pref", "poll_s"}
+# Number boxes start empty. Switches start off. Nothing here applies until the user fills it in.
+_OPTIONAL_NUMBERS = (
+    "lots", "max_lots", "max_open_positions", "sl_pct", "target_pct",
+    "trail_activate_pct", "trail_pct", "cooldown_min_after_loss",
+)
+_OFF_UNLESS_ON = (
+    "auto_entry", "auto_exit", "use_trailing", "exit_on_opposite", "exit_on_index_stop",
+    "avoid_expiry_day", "require_chain_confirm",
+)
 
 
 def _settings_path() -> Path:
@@ -360,27 +389,47 @@ def _setting_names() -> list[str]:
 
 
 def _load_settings() -> None:
-    """Put the last saved choices into the session once. A field the user has not touched keeps that value."""
-    if st.session_state.get("_fo_settings_loaded"):
-        return
+    """Put the last saved choices into the session once. Number boxes stay empty until the user types."""
     saved = {}
     try:
         saved = json.loads(_settings_path().read_text(encoding="utf-8"))
     except (OSError, ValueError):
         pass
-    for name in _setting_names():
-        key = f"fo_{name}"
-        if key not in st.session_state:
-            st.session_state[key] = saved[key] if key in saved else getattr(_D, name)
-    if "fo_underlyings" not in st.session_state:
-        known = set(_choice_labels())
-        picked = [x for x in (saved.get("fo_underlyings") or ["NIFTY 50"]) if x in known]
-        st.session_state["fo_underlyings"] = picked or ["NIFTY 50"]
-    st.session_state["_fo_settings_loaded"] = True
+    if not st.session_state.get("_fo_settings_loaded"):
+        for name in _setting_names():
+            if name in _OPTIONAL_NUMBERS or name in _OFF_UNLESS_ON:
+                continue
+            key = f"fo_{name}"
+            if key not in st.session_state:
+                st.session_state[key] = saved[key] if key in saved else getattr(_D, name)
+        if "fo_underlyings" not in st.session_state:
+            known = set(_choice_labels())
+            picked = [x for x in (saved.get("fo_underlyings") or ["NIFTY 50"]) if x in known]
+            st.session_state["fo_underlyings"] = picked or ["NIFTY 50"]
+        for name in _OPTIONAL_NUMBERS:
+            key = f"fo_in_{name}"
+            if key not in st.session_state and saved.get(key) not in (None, ""):
+                st.session_state[key] = saved[key]
+        for name in _OFF_UNLESS_ON:
+            key = f"fo_on_{name}"
+            if key not in st.session_state:
+                st.session_state[key] = bool(saved.get(key, False))
+        st.session_state["_fo_settings_loaded"] = True
+    if st.session_state.get("fo_in_lots") in (None, ""):
+        st.session_state["fo_in_lots"] = 2
+    if st.session_state.get("fo_in_max_open_positions") in (None, ""):
+        st.session_state["fo_in_max_open_positions"] = 10
 
 
 def _save_settings() -> None:
-    data = {f"fo_{name}": st.session_state[f"fo_{name}"] for name in _setting_names() if f"fo_{name}" in st.session_state}
+    data = {}
+    for name in _setting_names():
+        if name in _OPTIONAL_NUMBERS:
+            data[f"fo_in_{name}"] = st.session_state.get(f"fo_in_{name}")
+        elif name in _OFF_UNLESS_ON:
+            data[f"fo_on_{name}"] = bool(st.session_state.get(f"fo_on_{name}", False))
+        elif f"fo_{name}" in st.session_state:
+            data[f"fo_{name}"] = st.session_state[f"fo_{name}"]
     if "fo_underlyings" in st.session_state:
         data["fo_underlyings"] = list(st.session_state["fo_underlyings"])
     path = _settings_path()
@@ -392,6 +441,15 @@ def _save_settings() -> None:
         path.write_text(text, encoding="utf-8")
     except OSError:
         pass
+
+
+def _blank_number(label: str, name: str, lo, hi, step, disabled: bool = False) -> None:
+    """Empty until the user types. The number is ignored while the box is blank."""
+    key = f"fo_in_{name}"
+    kw = dict(min_value=lo, max_value=hi, step=step, key=key, placeholder="Enter to use", disabled=disabled)
+    if key not in st.session_state:
+        kw["value"] = None
+    st.number_input(label, **kw)
 
 
 def _setting_widgets(ctx, trader: AutoTrader) -> None:
@@ -412,11 +470,11 @@ def _setting_widgets(ctx, trader: AutoTrader) -> None:
                + (f" {len(picked)} selected." if picked else " Pick at least one."))
 
     st.markdown("##### When it buys")
-    st.toggle("Buy as soon as a tag appears", key="fo_auto_entry")
-    st.caption("On: STRAT BUY or BUY CE buys a call, and STRAT SELL or BUY PE buys a put, when that candle closes. Off: nothing is bought for you. You can still tap a price on the option chain.")
-    st.toggle("Skip the expiry that ends today", key="fo_avoid_expiry_day")
+    st.toggle("Buy as soon as a tag appears", key="fo_on_auto_entry")
+    st.caption("On: a BUY tag buys a call, and a SELL tag buys a put, when that candle closes. BUY CE and BUY PE are ignored. Off: nothing is bought for you. You can still tap a price on the option chain.")
+    st.toggle("Skip the expiry that ends today", key="fo_on_avoid_expiry_day")
     st.caption("On expiry day an option can lose value quickly even if NIFTY barely moves. On: use the next expiry. Off: use the nearest expiry, including today.")
-    st.toggle("Also require the option chain to agree", key="fo_require_chain_confirm")
+    st.toggle("Also require the option chain to agree", key="fo_on_require_chain_confirm")
     st.caption("On: a call is bought only if Option Chain Intelligence also says call, and the same for a put. If they disagree, that buy is skipped. Off: the chart tag alone is enough.")
 
     st.markdown("##### How big each buy is")
@@ -424,32 +482,32 @@ def _setting_widgets(ctx, trader: AutoTrader) -> None:
                  format_func=lambda k: "Same number every trade" if k == "fixed" else "Worked out from my risk %")
     fixed = st.session_state.get("fo_sizing", _D.sizing) == "fixed"
     st.caption("Same number uses the lots box below. Risk uses the % you set in Settings → Risk, and still cannot go above the cap.")
-    st.number_input("Lots on each buy", min_value=1, max_value=HARD_MAX_LOTS, step=1, key="fo_lots", disabled=not fixed)
-    st.caption(f"Used only when the choice above is “same number”. 1 lot of NIFTY is {lot} units, so the cost is the option price × {lot} × lots.")
-    st.number_input("Never buy more than this many lots", min_value=1, max_value=HARD_MAX_LOTS, step=1, key="fo_max_lots")
-    st.caption("A cap on one order. Risk mode cannot go past it either.")
-    st.number_input("Trades open at the same time", min_value=1, max_value=30, step=1, key="fo_max_open_positions")
-    st.caption("At 1, a new tag does nothing while a trade is still open. Set this to at least the number of names the algo trades if you want one position in each.")
+    _blank_number("Lots on each buy", "lots", 1, HARD_MAX_LOTS, 1, disabled=not fixed)
+    st.caption(f"Starts at 2 lots. 1 lot of NIFTY is {lot} units." if fixed else "Risk mode uses Settings → Risk instead of this box.")
+    _blank_number("Never buy more than this many lots", "max_lots", 1, HARD_MAX_LOTS, 1)
+    st.caption("Blank means no extra cap. Enter a number to limit one order.")
+    _blank_number("Trades open at the same time", "max_open_positions", 1, 30, 1)
+    st.caption("Starts at 10, so up to 10 trades can be open together. Change the number to allow more or fewer.")
 
     st.markdown("##### When it sells")
-    st.toggle("Let the algo sell", key="fo_auto_exit")
+    st.toggle("Let the algo sell", key="fo_on_auto_exit")
     st.caption("On: it sells at the stop, the target, the trailing stop, a flipped signal, or at 15:15. Off: it never sells. You close the trade yourself.")
-    st.number_input("Stop-loss, % below the price you paid", min_value=5.0, max_value=90.0, step=1.0, key="fo_sl_pct")
-    st.caption(f"Paid ₹100, this sells near ₹{stop_at:.0f}. It limits the loss. It does not remove it.")
-    st.number_input("Profit target, % above the price you paid (0 = none)", min_value=0.0, max_value=500.0, step=5.0, key="fo_target_pct")
-    st.caption(f"Paid ₹100, this sells near ₹{goal:.0f}." if algo.target_pct else "0 means no profit target. The trailing stop or the 15:15 square-off closes the trade.")
-    st.toggle("Move the stop up once you are in profit", key="fo_use_trailing")
+    _blank_number("Stop-loss, % below the price you paid", "sl_pct", 5.0, 90.0, 1.0)
+    st.caption(f"Paid ₹100, this sells near ₹{stop_at:.0f}." if algo.sl_pct else "Blank means no stop-loss from this box.")
+    _blank_number("Profit target, % above the price you paid", "target_pct", 1.0, 500.0, 5.0)
+    st.caption(f"Paid ₹100, this sells near ₹{goal:.0f}." if algo.target_pct else "Blank means no profit target.")
+    st.toggle("Move the stop up once you are in profit", key="fo_on_use_trailing")
     st.caption("After the option is up enough, the stop follows the highest price. If price falls back to the stop, it sells. The stop only moves up.")
-    st.number_input("Start trailing after the option is up by %", min_value=5.0, max_value=200.0, step=1.0, key="fo_trail_activate_pct")
-    st.caption("Trailing stays off until the gain reaches this. Before that, only the stop-loss above is active.")
-    st.number_input("Keep the stop this % under the highest price", min_value=3.0, max_value=60.0, step=1.0, key="fo_trail_pct")
-    st.caption(f"If the option peaks at ₹120, the stop sits near ₹{120 * (1 - algo.trail_pct / 100):.0f}. A later higher peak moves it up. It never moves down.")
-    st.toggle("Sell if the opposite tag appears", key="fo_exit_on_opposite")
-    st.caption("You are in a call and STRAT SELL or BUY PE appears, or the reverse. The open trade is sold before a new one is considered.")
-    st.toggle("Sell if NIFTY crosses the signal's stop", key="fo_exit_on_index_stop")
+    _blank_number("Start trailing after the option is up by %", "trail_activate_pct", 5.0, 200.0, 1.0)
+    st.caption("Blank means trailing does not start.")
+    _blank_number("Keep the stop this % under the highest price", "trail_pct", 3.0, 60.0, 1.0)
+    st.caption(f"If the option peaks at ₹120, the stop sits near ₹{120 * (1 - algo.trail_pct / 100):.0f}." if algo.trail_pct else "Blank means the stop is not trailed.")
+    st.toggle("Sell if the opposite tag appears", key="fo_on_exit_on_opposite")
+    st.caption("On: a SELL closes open calls and buys the put. A BUY closes open puts and buys the call. A second BUY while a call is open buys another call and does not sell the first.")
+    st.toggle("Sell if NIFTY crosses the signal's stop", key="fo_on_exit_on_index_stop")
     st.caption("The tag that opened the trade has a stop on the index. If NIFTY goes through that level, the option is sold even if the option price has not hit its own stop.")
-    st.number_input("Minutes to wait after a losing trade", min_value=0, max_value=120, step=1, key="fo_cooldown_min_after_loss")
-    st.caption("After a trade is sold at a loss, ignore new tags for this long. 0 means the next tag can buy immediately.")
+    _blank_number("Minutes to wait after a losing trade", "cooldown_min_after_loss", 1, 120, 1)
+    st.caption("Blank means the next tag can buy immediately.")
     st.caption(f"Two times are fixed: no new buy after {_D.no_entry_after[0]}:{_D.no_entry_after[1]:02d}, and any trade still open is sold at {_D.square_off[0]}:{_D.square_off[1]:02d}.")
     _save_settings()
     if trader.analysis_fn is not None and trader.data_broker is not None:

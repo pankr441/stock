@@ -42,6 +42,14 @@ def signal(action="CE", score=80.0, bars_ago=0, status="LIVE", price=SPOT):
     return NS(price=price, decision=dec, md=NS(status=status))
 
 
+def with_buy(a=None, start="2026-12-14 10:15"):
+    """A BUY tag (strategy cross). BUY CE / BUY PE on the decision are not what the algo trades."""
+    a = a or signal()
+    idx = pd.date_range(start, periods=3, freq="5min")
+    a.d = pd.DataFrame({"strat_score": [0.0, 10.0, 70.0], "atr": [40.0, 40.0, 40.0]}, index=idx)
+    return a
+
+
 class Prices:
     """Mutable option prices shared by the fake data broker."""
     def __init__(self):
@@ -52,7 +60,7 @@ class Prices:
 
 
 def make_trader(algo=None, a=None):
-    prices, state = Prices(), {"a": a or signal()}
+    prices, state = Prices(), {"a": a or with_buy()}
     tr = AutoTrader(lambda: NOW, lambda cfg, now: True, sleep_fn=lambda s: None, state_file=None, event_file=None)
     tr.configure(algo or AlgoConfig(underlyings=("NIFTY 50",)), {"NIFTY 50": AppConfig()}, lambda label: state["a"],
                  lambda label, avoid: chain(), prices)
@@ -111,6 +119,19 @@ class RuleTests(unittest.TestCase):
         self.assertEqual(lots, 0)
         self.assertIn("Not enough funds", why)
 
+    def test_a_blank_field_is_not_a_rule(self):
+        risk = AppConfig().risk
+        lots, why = entry_lots(AlgoConfig(lots=0, max_lots=0), 100.0, 65, 1_000_000, risk)
+        self.assertEqual(lots, 0)
+        self.assertIn("Enter how many lots", why)
+        p = new_position("p", "X", "NIFTY 50", "CE", 65, 65, 100.0, AlgoConfig(sl_pct=0, target_pct=0, use_trailing=True, trail_activate_pct=0, trail_pct=0))
+        self.assertEqual((p.sl, p.target), (0.0, 0.0))
+        self.assertEqual(exit_reason(p, 50.0, 25900, "", NOW, AlgoConfig(sl_pct=0, target_pct=0, use_trailing=True, trail_activate_pct=0, trail_pct=0, exit_on_opposite=False, exit_on_index_stop=False)), "")
+        self.assertEqual(self.block(open_count=5, cfg_open=0) if False else entry_block(
+            AlgoConfig(max_open_positions=0, cooldown_min_after_loss=0), DayStats(last_loss_at=NOW.isoformat()),
+            open_count=5, now=NOW, underlying="NIFTY 50", action="CE", bars_ago=0, signal_time="t2",
+            index_price=25900.0, signal_entry=25900.0, atr=40.0), "")
+
 
 class PaperBrokerTests(unittest.TestCase):
     def test_buy_sell_cycle_and_no_short_selling(self):
@@ -160,10 +181,10 @@ class PresetAndSummaryTests(unittest.TestCase):
         import fo_view
         from dataclasses import replace
         text = fo_view._summary(replace(AlgoConfig(), sl_pct=20.0, target_pct=0.0, cooldown_min_after_loss=12))
-        self.assertIn("STRAT BUY", text)
+        self.assertIn("BUY", text)
+        self.assertIn("SELL", text)
         self.assertIn("BUY CE", text)
-        self.assertIn("STRAT SELL", text)
-        self.assertIn("BUY PE", text)
+        self.assertIn("ignored", text)
         self.assertIn("-20%", text)
         self.assertIn("no fixed target", text)
         self.assertIn("12 min", text)
@@ -226,7 +247,7 @@ class EngineTests(unittest.TestCase):
         self.assertEqual([p.status for p in tr.positions.values()], ["OPEN"])
 
     def test_live_needs_arming_and_paper_can_trade_on_delayed_data(self):
-        tr, _, _ = make_trader(a=signal(status="DELAYED"))
+        tr, _, _ = make_trader(a=with_buy(signal(status="DELAYED")))
         tr.mode = "LIVE"
         with self.assertRaises(RuntimeError):
             tr.broker
@@ -238,15 +259,15 @@ class EngineTests(unittest.TestCase):
         tr.tick()
         self.assertEqual(tr.day.trades, 1)
 
-    def test_any_ce_or_pe_buys_and_no_trade_does_nothing(self):
-        tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",)), a=signal(score=1.0))
-        tr.tick()
-        self.assertEqual(len(tr.positions), 1)
-        tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",)), a=signal(action="NO TRADE"))
-        tr.tick()
-        self.assertEqual(tr.positions, {})
+    def test_buy_ce_and_buy_pe_do_not_open_a_trade(self):
+        for action in ("CE", "PE"):
+            tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",)), a=signal(action=action))
+            tr.tick()
+            self.assertEqual(tr.positions, {})
 
     def test_strat_sell_buys_a_put_and_strat_buy_buys_a_call(self):
+        self.assertEqual(strat_cross(0, 20), "CE")        # first strategy, before the move is over
+        self.assertEqual(strat_cross(0, 10), "")
         self.assertEqual(strat_cross(10, 60), "CE")
         self.assertEqual(strat_cross(-10, -60), "PE")
         self.assertEqual(strat_cross(60, 80), "")          # already tagged, not a new cross
@@ -263,6 +284,43 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(pos[0].kind, kind)
             tr.tick()
             self.assertEqual(tr.day.trades, 1)             # the same tag is not bought again
+
+    def test_a_sell_closes_the_call_and_buys_the_put_every_flip(self):
+        from dataclasses import replace
+        tr, prices, state = make_trader()
+        tr.tick()
+        call = next(iter(tr.positions.values()))
+        self.assertEqual(call.kind, "CE")
+        prices.p[call.symbol] = 80.0
+        tr.cfg = replace(tr.cfg, auto_exit=False, exit_on_opposite=False, cooldown_min_after_loss=10)
+        idx = pd.date_range("2026-12-14 10:20", periods=3, freq="5min")
+        sell = signal(action="NO TRADE")
+        sell.d = pd.DataFrame({"strat_score": [0.0, 10.0, -60.0], "atr": [40.0, 40.0, 40.0]}, index=idx)
+        state["a"] = sell
+        tr.tick()
+        open_pos = [p for p in tr.positions.values() if p.status == "OPEN"]
+        self.assertEqual(call.status, "CLOSED")
+        self.assertEqual([p.kind for p in open_pos], ["PE"])
+        put = open_pos[0]
+        buy = signal(action="NO TRADE")
+        buy.d = pd.DataFrame({"strat_score": [0.0, -10.0, 70.0], "atr": [40.0, 40.0, 40.0]},
+                             index=pd.date_range("2026-12-14 10:40", periods=3, freq="5min"))
+        state["a"] = buy
+        tr.tick()
+        open_pos = [p for p in tr.positions.values() if p.status == "OPEN"]
+        self.assertEqual(put.status, "CLOSED")
+        self.assertEqual([p.kind for p in open_pos], ["CE"])
+
+    def test_a_second_buy_adds_a_call_and_keeps_the_first(self):
+        tr, _, state = make_trader(AlgoConfig(underlyings=("NIFTY 50",), max_open_positions=0), a=with_buy())
+        tr.tick()
+        first = next(iter(tr.positions.values()))
+        state["a"] = with_buy(start="2026-12-14 10:40")
+        tr.tick()
+        open_pos = [p for p in tr.positions.values() if p.status == "OPEN"]
+        self.assertEqual(first.status, "OPEN")
+        self.assertEqual(len(open_pos), 2)
+        self.assertTrue(all(p.kind == "CE" for p in open_pos))
 
     def test_manual_sell_is_reduce_only(self):
         tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",), auto_entry=False))

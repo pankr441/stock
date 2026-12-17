@@ -93,15 +93,16 @@ class DayStats:
 def new_position(pid: str, symbol: str, underlying: str, kind: str, qty: int, lot_size: int, fill: float, cfg: AlgoConfig,
                  strike: float = 0.0, expiry: str = "", index_stop: float | None = None, signal_time: str = "",
                  source: str = "algo", managed: bool = True, now: str = "") -> ManagedPosition:
-    return ManagedPosition(pid, symbol, underlying, kind, qty, lot_size, fill, round(fill * (1 - cfg.sl_pct / 100), 2),
-                           round(fill * (1 + cfg.target_pct / 100), 2) if cfg.target_pct > 0 else 0.0, fill, strike, expiry,
+    sl = round(fill * (1 - cfg.sl_pct / 100), 2) if cfg.sl_pct and cfg.sl_pct > 0 else 0.0
+    target = round(fill * (1 + cfg.target_pct / 100), 2) if cfg.target_pct and cfg.target_pct > 0 else 0.0
+    return ManagedPosition(pid, symbol, underlying, kind, qty, lot_size, fill, sl, target, fill, strike, expiry,
                            index_stop, now, signal_time, source, managed)
 
 
 def update_trailing(pos: ManagedPosition, ltp: float, cfg: AlgoConfig) -> None:
     """Raise the peak and, once the trade is in profit by the activation level, ratchet the stop up (never down)."""
     pos.peak = max(pos.peak, ltp)
-    if cfg.use_trailing and pos.peak >= pos.entry * (1 + cfg.trail_activate_pct / 100):
+    if cfg.use_trailing and cfg.trail_activate_pct > 0 and cfg.trail_pct > 0 and pos.peak >= pos.entry * (1 + cfg.trail_activate_pct / 100):
         pos.trail_on = True
         pos.sl = max(pos.sl, round(pos.peak * (1 - cfg.trail_pct / 100), 2))
 
@@ -123,7 +124,7 @@ def exit_reason(pos: ManagedPosition, ltp: float, index_price: float | None, sig
     if cfg.exit_on_index_stop and pos.index_stop is not None and index_price is not None:
         if (pos.kind == "CE" and index_price <= pos.index_stop) or (pos.kind == "PE" and index_price >= pos.index_stop):
             return f"Index hit the signal's stop-loss level ({pos.index_stop:,.2f})"
-    if ltp <= pos.sl:
+    if pos.sl and ltp <= pos.sl:
         return "Trailing stop-loss hit" if pos.trail_on else "Stop-loss hit"
     if pos.target and ltp >= pos.target:
         return "Target reached"
@@ -133,7 +134,8 @@ def exit_reason(pos: ManagedPosition, ltp: float, index_price: float | None, sig
 
 
 def entry_block(cfg: AlgoConfig, day: DayStats, open_count: int, now: datetime, underlying: str, action: str,
-                bars_ago: int | None, signal_time: str, index_price: float, signal_entry: float, atr: float) -> str:
+                bars_ago: int | None, signal_time: str, index_price: float, signal_entry: float, atr: float,
+                flip: bool = False) -> str:
     """Reason a fresh signal must NOT be traded ('' = go)."""
     if day.halted:
         return f"Trading halted: {day.halt_reason}"
@@ -145,9 +147,9 @@ def entry_block(cfg: AlgoConfig, day: DayStats, open_count: int, now: datetime, 
         return "Signal is too old"
     if day.traded_signals.get(underlying) == signal_time:
         return "This signal was already acted on"
-    if open_count >= cfg.max_open_positions:
+    if cfg.max_open_positions and open_count >= cfg.max_open_positions:
         return f"Already at the maximum of {cfg.max_open_positions} open position(s)"
-    if day.last_loss_at:
+    if not flip and cfg.cooldown_min_after_loss and day.last_loss_at:
         waited = (now - datetime.fromisoformat(day.last_loss_at)).total_seconds() / 60
         if waited < cfg.cooldown_min_after_loss:
             return f"Cooling off after a loss ({cfg.cooldown_min_after_loss - waited:.0f} min left)"
@@ -164,8 +166,11 @@ def entry_lots(cfg: AlgoConfig, premium: float, lot_size: int, funds: float, ris
 
         lots = position_size(risk, risk_pts, premium, delta).lots
     else:
+        if not cfg.lots:
+            return 0, "Enter how many lots to buy"
         lots = cfg.lots
-    lots = min(lots, cfg.max_lots, HARD_MAX_LOTS)
+    cap = cfg.max_lots if cfg.max_lots else HARD_MAX_LOTS
+    lots = min(lots, cap, HARD_MAX_LOTS)
     affordable = int(funds // (premium * lot_size * 1.03)) if premium > 0 and lot_size > 0 else 0
     if affordable < lots:
         lots = affordable

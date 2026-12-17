@@ -74,7 +74,7 @@ def _default_weights() -> dict:
 class SignalConfig:
     weights: dict = field(default_factory=_default_weights)
     strong_threshold: float = 80.0    # setup-strength bands, NOT win probabilities
-    moderate_threshold: float = 65.0
+    moderate_threshold: float = 60.0
     options_weight: float = 15.0      # option-chain factor (OI, change in OI, PCR); counts only on bars where live chain data was recorded, 0 = off
     min_confirmations: int = 4        # independent factors that must agree
     require_trigger: bool = True      # need a pattern or a breakout, not just trend alignment
