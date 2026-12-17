@@ -43,6 +43,15 @@ class QuoteBoard:
         self._ensure()
         return self.url()
 
+    def seen(self) -> None:
+        """The open chart asked for prices, so keep polling. A Streamlit rerun is not required."""
+        with self._lock:
+            self.touched = time.time()
+
+    def _idle(self) -> bool:
+        with self._lock:
+            return time.time() - self.touched > 90
+
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}/quotes" if self.port else ""
 
@@ -71,6 +80,7 @@ class QuoteBoard:
                 self._send(204)
 
             def do_GET(self):
+                board.seen()
                 self._send(200, json.dumps(board.snapshot()).encode())
 
             def log_message(self, *args):
@@ -83,7 +93,7 @@ class QuoteBoard:
 
     def _loop(self) -> None:
         while True:
-            idle = time.time() - self.touched > 90
+            idle = self._idle()
             if not idle:
                 try:
                     self._pull()

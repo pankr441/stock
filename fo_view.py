@@ -263,7 +263,19 @@ def _signal_card(a, label: str, trader: AutoTrader) -> None:
            f'{esc(dec.blockers[0]) if dec.blockers else ""}<br>{strat}Algo: <b>{esc(why or "watching")}</b></div></div>')
 
 
+def _keep_quotes(client, exchange: str, symbol: str) -> None:
+    """Ask Groww for the chart symbol every few seconds. The quote feed otherwise sleeps after 90s."""
+    @st.fragment(run_every=4)
+    def body() -> None:
+        if client is not None and symbol:
+            get_board().watch(client, exchange, symbol)
+    body()
+
+
 def _chart_block(ctx, label: str, cfg, client, trader: AutoTrader, price_slot) -> None:
+    if cfg.data.groww_enabled and cfg.data.groww_trading_symbol:
+        _keep_quotes(client, cfg.data.groww_exchange, cfg.data.groww_trading_symbol)
+
     def body() -> None:
         try:
             bias = oci_view.get_service().option_bias(INTERVAL_MINUTES[ctx.interval]) if label == "NIFTY 50" else None

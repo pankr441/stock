@@ -3,7 +3,9 @@
 Python only prepares data; `assets/tv_chart.js` draws it. Compared with the Plotly chart this gives a free-moving
 crosshair with the exact price shown on the axis, an OHLC readout, a coloured last-price tag, and in-place updates.
 """
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
@@ -20,14 +22,19 @@ MAX_BARS = 450
 MAX_MINUTES = 1125                  # about three sessions of 1-minute bars (older bars fall back to the candle's own values)
 
 _component = None
+_js_mtime = None
 
 
 def _renderer():
-    global _component
-    if _component is None:
+    global _component, _js_mtime
+    code_path = _ASSETS / "tv_chart.js"
+    mtime = code_path.stat().st_mtime
+    if _component is None or mtime != _js_mtime:
         lib = (_ASSETS / "lightweight-charts.standalone.js").read_text(encoding="utf-8")
-        code = (_ASSETS / "tv_chart.js").read_text(encoding="utf-8")
-        _component = st.components.v2.component("tv_live_chart", js=lib + "\n" + code)
+        code = code_path.read_text(encoding="utf-8")
+        _js_mtime = mtime
+        # New name so a JS fix reaches the browser without restarting Streamlit.
+        _component = st.components.v2.component(f"tv_live_chart_{int(mtime)}", js=lib + "\n" + code)
     return _component
 
 
@@ -140,6 +147,9 @@ def tv_payload(d: pd.DataFrame, extra: pd.DataFrame | None, cfg: AppConfig, inte
         rsi_levels=[[cfg.signal.rsi_overbought, DOWN], [50, "#4b5365"], [cfg.signal.rsi_oversold, UP]],
         markers=markers, labels=labels, info=info, levels=out_levels, last_price=float(last), last_color=UP if last >= ref else DOWN,
         quote_url=quote_url, index_symbol=index_symbol, prev_close=float(prev_close or 0),
+        session_open_min=int(cfg.data.session_open[0] * 60 + cfg.data.session_open[1]),
+        session_close_min=int(cfg.data.session_close[0] * 60 + cfg.data.session_close[1]),
+        tz_offset=int(datetime.now(ZoneInfo(cfg.data.tz)).utcoffset().total_seconds()),
     )
 
 

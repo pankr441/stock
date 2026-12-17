@@ -332,6 +332,7 @@ export default function (component) {
   const { data, parentElement } = component;
   let st = parentElement.__tv;
   if (st && (!st.host.isConnected || st.sig !== data.sig)) {
+    if (st.quoteTimer) { clearInterval(st.quoteTimer); st.quoteTimer = null; }
     try { st.chart.remove(); } catch (e) { /* already gone */ }
     st.host.remove();
     st = parentElement.__tv = null;
@@ -348,7 +349,9 @@ export default function (component) {
   }
   if (!st.quoteTimer) {
     st.quoteTimer = setInterval(() => {
-      if (!st.host.isConnected) { clearInterval(st.quoteTimer); st.quoteTimer = null; return; }
+      // A Streamlit rerun (the P&L card, for example) can detach this node for a moment.
+      // Stopping the timer there left the candle frozen until a full reload.
+      if (!st.host.isConnected) return;
       const url = st.data && st.data.quote_url;
       const sym = st.data && st.data.index_symbol;
       if (!url || !sym) return;
@@ -357,17 +360,46 @@ export default function (component) {
   }
 }
 
-// Move the last candle and the dotted price line with each quote, so the chart ticks between Streamlit refreshes.
+// Exchange wall-clock, encoded the same way as the candle times (so 9:15 IST lines up with the axis).
+function exchangeNow(st) {
+  return Math.floor(Date.now() / 1000) + ((st.data && st.data.tz_offset) || 0);
+}
+
+// Candle open for "now", aligned to the session (9:15, 9:20, …) like Groww. Outside market hours, stay on the last bar.
+function bucket(st, now) {
+  const bar = st.lastBar;
+  const step = Math.max(60, ((st.data && st.data.interval_min) || 1) * 60);
+  const openMin = (st.data && st.data.session_open_min != null) ? st.data.session_open_min : 9 * 60 + 15;
+  const closeMin = (st.data && st.data.session_close_min != null) ? st.data.session_close_min : 15 * 60 + 30;
+  const day = Math.floor(now / 86400) * 86400;
+  const sod = now - day;
+  const dow = new Date(day * 1000).getUTCDay();
+  if (!bar || dow === 0 || dow === 6 || sod < openMin * 60 || sod >= closeMin * 60) return bar ? bar.time : day;
+  const k = Math.floor((sod - openMin * 60) / step);
+  return day + openMin * 60 + k * step;
+}
+
+// Groww-style tick: the current candle breathes with each price, and a new candle opens when the timeframe rolls.
 function nudge(st, px) {
   paintPrice(px, st.data && st.data.prev_close);
   const bar = st.lastBar;
   if (!bar || !st.candle) return;
-  const high = Math.max(bar.high, px), low = Math.min(bar.low, px);
-  const next = { time: bar.time, open: bar.open, high, low, close: px };
+  const open = bucket(st, exchangeNow(st));
+  const rolled = open > bar.time;
+  const next = rolled
+    ? { time: open, open: px, high: px, low: px, close: px }
+    : { time: bar.time, open: bar.open, high: Math.max(bar.high, px), low: Math.min(bar.low, px), close: px };
   try { st.candle.update(next); } catch (e) { return; }
+  if (rolled && st.chart) {
+    const ts = st.chart.timeScale();
+    const before = ts.getVisibleLogicalRange();
+    const follow = !before || before.to >= st.n - 1;
+    st.n += 1;
+    if (follow && before) ts.setVisibleLogicalRange({ from: before.from + 1, to: before.to + 1 });
+  }
   st.lastBar = next;
-  if (st.barMap) st.barMap.set(bar.time, [bar.open, high, low, px]);
-  const col = px >= ((st.data && st.data.prev_close) || bar.open) ? UP : DN;
+  if (st.barMap) st.barMap.set(next.time, [next.open, next.high, next.low, next.close]);
+  const col = px >= ((st.data && st.data.prev_close) || next.open) ? UP : DN;
   if (st.liveLine) { try { st.liveLine.applyOptions({ price: px, color: col, axisLabelColor: col }); } catch (e) { /* line replaced */ } }
   if (st.draw) st.draw(null);
 }
