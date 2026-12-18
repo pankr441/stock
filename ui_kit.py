@@ -4,6 +4,7 @@ Every page uses these so the app stays visually consistent. Colours mean the sam
 green = bullish / profit, red = bearish / loss, grey = sideways / no trade, amber = pending / delayed, blue = accent.
 """
 import html
+import json
 import re
 from pathlib import Path
 
@@ -313,6 +314,31 @@ def inject_css() -> None:
 _theme_component = None
 
 
+def _skin_file() -> Path:
+    return Path(__file__).parent / "data" / "ui_skin.json"
+
+
+def load_saved_skin() -> None:
+    """Put the last colour style back before the page draws. A browser refresh starts a new session."""
+    if "ui_skin" in st.session_state:
+        return
+    try:
+        name = json.loads(_skin_file().read_text(encoding="utf-8")).get("skin")
+    except Exception:
+        return
+    if name in SKINS:
+        st.session_state["ui_skin"] = name
+
+
+def _save_skin() -> None:
+    name = st.session_state.get("ui_skin")
+    if name not in SKINS:
+        return
+    path = _skin_file()
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"skin": name}), encoding="utf-8")
+
+
 def theme_sync(paths: list[str] | None = None) -> None:
     """Invisible component that copies the active Streamlit theme (light / dark) onto <html data-theme=...> so our CSS and charts follow it.
     It also flips Streamlit's own theme each time the sidebar toggle (theme_toggle) is pressed, and remembers the choice for every page.
@@ -353,8 +379,9 @@ def theme_toggle() -> None:
     """Sidebar button that switches the whole app between light and dark, plus a colour style picker."""
     st.button("◐  Light / dark mode", key="theme_btn", on_click=_bump_theme, width="stretch",
               help="Switch between the light and dark look. Everything follows: cards, tables and charts.")
-    st.selectbox("Colour style", list(SKINS), key="ui_skin",
+    st.selectbox("Colour style", list(SKINS), key="ui_skin", on_change=_save_skin,
                  help="Dark styles: Midnight, Dracula, Nord, Tokyo Night, Catppuccin Mocha, GitHub Dark, Solarized Dark, Ocean, Forest, Aurora, Sunset. Light styles: GitHub Light, Solarized Light, Catppuccin Latte, Paper, Sky. A style only shows in its own mode, so use the Light / dark button to match.")
+    _save_skin()
 
 
 # Wheel / pinch over a chart zooms the CHART (not the page); double-click resets; drag pans.

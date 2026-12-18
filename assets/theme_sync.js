@@ -46,10 +46,20 @@ function viaStorage(target) {
   try { window.location.reload(); } catch (e) { /* nothing else to do */ }
 }
 
+try {
+  const kept = localStorage.getItem("ui_skin");
+  if (kept) document.documentElement.dataset.skin = kept;
+} catch (e) { /* storage blocked */ }
+
 export default function (component) {
   const n = (component.data && component.data.n) || 0;
   const paths = (component.data && component.data.paths) || [];
-  document.documentElement.dataset.skin = (component.data && component.data.skin) || "default";
+  const skin = (component.data && component.data.skin) || "default";
+  document.documentElement.dataset.skin = skin;
+  try {
+    if (skin === "default") localStorage.removeItem("ui_skin");
+    else localStorage.setItem("ui_skin", skin);
+  } catch (e) { /* storage blocked */ }
   if (!window.__themeSync) {
     const root = document.documentElement;
     const apply = () => {

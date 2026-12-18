@@ -31,7 +31,7 @@ class DataConfig:
     groww_trading_symbol: str = "NIFTY"
     strike_step: float = 50.0
     use_futures_volume: bool = True       # index has no volume; borrow NIFTY futures volume (Groww only)
-    refresh_seconds: int = 15
+    refresh_seconds: int = 5
     chain_refresh_seconds: int = 60
 
 

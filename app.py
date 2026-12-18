@@ -10,7 +10,7 @@ import ui_pages as pg
 from data_provider import market_open
 from markets import MARKETS, build_config
 from ui_context import build_context, choose_instrument, quick_settings
-from ui_kit import esc, inject_css, md, theme_sync, theme_toggle
+from ui_kit import esc, inject_css, load_saved_skin, md, theme_sync, theme_toggle
 
 st.set_page_config(page_title="Market Signals", page_icon=":material/candlestick_chart:", layout="wide", initial_sidebar_state="expanded")
 inject_css()
@@ -75,6 +75,7 @@ with st.sidebar:
     pages = [p for g in groups.values() for p in g]
     current = st.navigation(pages, position="hidden")
     active = next(p.url_path for p in pages if p is current)
+    load_saved_skin()
     theme_sync(["/"] + [f"/{p.url_path}" for p in pages if p.url_path])
     # Highlight the open page (page links expose no "current" attribute, so each link sits in a keyed container).
     md(f'<style>.st-key-nav_{active} [data-testid="stPageLink-NavLink"]{{background:rgba(59,130,246,.15);border-left-color:#3b82f6;'

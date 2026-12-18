@@ -75,7 +75,10 @@ def quick_settings(market: MarketSpec) -> tuple[str, str, int, dict]:
         else:
             pref = "yahoo"
             st.caption("Data source: Yahoo Finance (may be delayed)")
-        refresh = st.selectbox("Auto-refresh (detail pages)", [5, 10, 15, 30, 60], index=2, format_func=lambda s: f"{s} s", key="sg_refresh")
+        if not st.session_state.get("_refresh_default_5s"):
+            st.session_state["sg_refresh"] = 5
+            st.session_state["_refresh_default_5s"] = True
+        refresh = st.selectbox("Auto-refresh (detail pages)", [5, 10, 15, 30, 60], index=0, format_func=lambda s: f"{s} s", key="sg_refresh")
         bars = st.slider("Candles shown", 60, 400, 150, 10, key="sg_bars")
         view = {"bars": bars, "bb": st.checkbox("Bollinger Bands", True, key="sg_v_bb"),
                 "sr": st.checkbox("Support / resistance", True, key="sg_v_sr"),
