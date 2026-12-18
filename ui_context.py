@@ -64,8 +64,11 @@ def reset_settings() -> None:
 def quick_settings(market: MarketSpec) -> tuple[str, str, int, dict]:
     """Candle size and chart options (sidebar). Returns (interval, provider, refresh_seconds, view)."""
     with st.expander("Chart & data options"):
-        interval = st.selectbox("Candle size", list(INTERVAL_MINUTES), index=2, key="sg_interval",
-                                help="Each candle summarises this much time. 5m is a good balance.")
+        if not st.session_state.get("_candle_default_1m"):
+            st.session_state["sg_interval"] = "1m"
+            st.session_state["_candle_default_1m"] = True
+        interval = st.selectbox("Candle size", list(INTERVAL_MINUTES), index=0, key="sg_interval",
+                                help="Each candle summarises this much time. Starts at 1 minute.")
         if market.has_groww:
             pref = "groww"
             st.caption("Data source: Groww")

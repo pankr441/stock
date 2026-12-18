@@ -433,6 +433,11 @@ def _setting_names() -> list[str]:
     return [f.name for f in fields(AlgoConfig) if f.name not in _SETTINGS_SKIP]
 
 
+def _touch_switch(name: str) -> None:
+    """The user moved this switch. That choice is kept. An untouched switch stays on its default."""
+    st.session_state[f"_touched_{name}"] = True
+
+
 def _load_settings(ctx=None) -> None:
     """Put the last saved choices into the session once. Number boxes stay empty until the user types."""
     saved = {}
@@ -467,11 +472,16 @@ def _load_settings(ctx=None) -> None:
                 # Buy and sell start on for India and the US. The other switches stay off.
                 st.session_state[key] = bool(saved[key]) if key in saved else name in _ON_BY_DEFAULT
         st.session_state["_fo_settings_loaded"] = True
-    # These two used to be saved off. Turn each on once, then a later choice to switch it off is kept.
-    if not saved.get("_buy_default_on"):
-        st.session_state["fo_on_auto_entry"] = True
-    if not saved.get("_sell_default_on"):
-        st.session_state["fo_on_auto_exit"] = True
+    # Buy and sell start on. A saved "off" is kept only after you move that switch yourself.
+    for name in _ON_BY_DEFAULT:
+        key = f"fo_on_{name}"
+        if saved.get(f"_touched_{name}"):
+            st.session_state[f"_touched_{name}"] = True
+        touched = bool(st.session_state.get(f"_touched_{name}"))
+        if not touched:
+            st.session_state[key] = True
+        elif key not in st.session_state:
+            st.session_state[key] = bool(saved.get(key, True))
     if st.session_state.get("fo_in_lots") in (None, ""):
         st.session_state["fo_in_lots"] = 2
     if st.session_state.get("fo_in_max_open_positions") in (None, ""):
@@ -489,6 +499,11 @@ def _save_settings() -> None:
             data[f"fo_{name}"] = st.session_state[f"fo_{name}"]
     data["_buy_default_on"] = True
     data["_sell_default_on"] = True
+    for name in _ON_BY_DEFAULT:
+        touched = bool(st.session_state.get(f"_touched_{name}"))
+        data[f"_touched_{name}"] = touched
+        if not touched:
+            data[f"fo_on_{name}"] = True
     if "fo_underlyings" in st.session_state:
         data["fo_underlyings"] = list(st.session_state["fo_underlyings"])
     if "fo_underlyings_us" in st.session_state:
@@ -537,7 +552,7 @@ def _setting_widgets(ctx, trader: AutoTrader) -> None:
                + (f" {len(picked)} selected." if picked else " Pick at least one."))
 
     st.markdown("##### When it buys")
-    st.toggle("Buy as soon as a tag appears", key="fo_on_auto_entry")
+    st.toggle("Buy as soon as a tag appears", key="fo_on_auto_entry", on_change=_touch_switch, args=("auto_entry",))
     st.caption("On: BUY or BUY CE buys a call, and SELL or BUY PE buys a put, when that candle closes. Off: nothing is bought for you. You can still tap a price on the option chain.")
     st.toggle("Skip the expiry that ends today", key="fo_on_avoid_expiry_day")
     st.caption("On expiry day an option can lose value quickly even if NIFTY barely moves. On: use the next expiry. Off: use the nearest expiry, including today.")
@@ -558,7 +573,7 @@ def _setting_widgets(ctx, trader: AutoTrader) -> None:
     st.caption("Starts at 10, so up to 10 trades can be open together. Change the number to allow more or fewer.")
 
     st.markdown("##### When it sells")
-    st.toggle("Let the algo sell", key="fo_on_auto_exit")
+    st.toggle("Let the algo sell", key="fo_on_auto_exit", on_change=_touch_switch, args=("auto_exit",))
     st.caption("On: it sells at the stop, the target, the trailing stop, a flipped signal, or at 15:15. Off: it never sells. You close the trade yourself.")
     _blank_number("Stop-loss, % below the price you paid", "sl_pct", 5.0, 90.0, 1.0)
     st.caption(f"Paid ₹100, this sells near ₹{stop_at:.0f}." if algo.sl_pct else "Blank means no stop-loss from this box.")
