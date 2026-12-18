@@ -243,7 +243,7 @@ def _algo_cfg(ctx) -> AlgoConfig:
     ss = st.session_state
     names = {f.name for f in fields(AlgoConfig)} - {"underlyings", "interval", "no_entry_after", "square_off", "product", "pref", "poll_s"}
     vals = {n: ss.get(f"fo_{n}", getattr(_D, n)) for n in names}
-    vals.update({n: bool(ss.get(f"fo_on_{n}", n == "auto_entry")) for n in _OFF_UNLESS_ON})
+    vals.update({n: bool(ss.get(f"fo_on_{n}", n in _ON_BY_DEFAULT)) for n in _OFF_UNLESS_ON})
     vals.update(lots=_entered("lots", 2), max_lots=_entered("max_lots", HARD_MAX_LOTS),
                 max_open_positions=_entered("max_open_positions", 10), sl_pct=_entered("sl_pct", 0.0),
                 target_pct=_entered("target_pct", 0.0), trail_activate_pct=_entered("trail_activate_pct", 0.0),
@@ -422,6 +422,7 @@ _OFF_UNLESS_ON = (
     "auto_entry", "auto_exit", "use_trailing", "exit_on_opposite", "exit_on_index_stop",
     "avoid_expiry_day", "require_chain_confirm",
 )
+_ON_BY_DEFAULT = {"auto_entry", "auto_exit"}
 
 
 def _settings_path() -> Path:
@@ -463,12 +464,14 @@ def _load_settings(ctx=None) -> None:
         for name in _OFF_UNLESS_ON:
             key = f"fo_on_{name}"
             if key not in st.session_state:
-                # Buy as soon as a tag appears starts on for India and the US. The other switches stay off.
-                st.session_state[key] = bool(saved[key]) if key in saved else name == "auto_entry"
+                # Buy and sell start on for India and the US. The other switches stay off.
+                st.session_state[key] = bool(saved[key]) if key in saved else name in _ON_BY_DEFAULT
         st.session_state["_fo_settings_loaded"] = True
-    # The buy switch used to be saved off. Turn it on once, then a later choice to switch it off is kept.
+    # These two used to be saved off. Turn each on once, then a later choice to switch it off is kept.
     if not saved.get("_buy_default_on"):
         st.session_state["fo_on_auto_entry"] = True
+    if not saved.get("_sell_default_on"):
+        st.session_state["fo_on_auto_exit"] = True
     if st.session_state.get("fo_in_lots") in (None, ""):
         st.session_state["fo_in_lots"] = 2
     if st.session_state.get("fo_in_max_open_positions") in (None, ""):
@@ -481,10 +484,11 @@ def _save_settings() -> None:
         if name in _OPTIONAL_NUMBERS:
             data[f"fo_in_{name}"] = st.session_state.get(f"fo_in_{name}")
         elif name in _OFF_UNLESS_ON:
-            data[f"fo_on_{name}"] = bool(st.session_state.get(f"fo_on_{name}", name == "auto_entry"))
+            data[f"fo_on_{name}"] = bool(st.session_state.get(f"fo_on_{name}", name in _ON_BY_DEFAULT))
         elif f"fo_{name}" in st.session_state:
             data[f"fo_{name}"] = st.session_state[f"fo_{name}"]
     data["_buy_default_on"] = True
+    data["_sell_default_on"] = True
     if "fo_underlyings" in st.session_state:
         data["fo_underlyings"] = list(st.session_state["fo_underlyings"])
     if "fo_underlyings_us" in st.session_state:
