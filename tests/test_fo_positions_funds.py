@@ -2,10 +2,19 @@
 import unittest
 from types import SimpleNamespace
 
+from fo_broker import position_book_pnl
 from fo_view import _first_buy_sell, _opt_parts, _order_card_html, _order_status_view, _order_title, _pnl_pct, _pos_card_html
 
 
 class PositionsOrdersTests(unittest.TestCase):
+    def test_groww_book_counts_a_closed_trade_and_an_open_one(self):
+        closed = {"trading_symbol": "NIFTY26D2225750CE", "credit_quantity": 65, "credit_price": 100,
+                  "debit_quantity": 65, "debit_price": 110, "quantity": 0}
+        still = {"trading_symbol": "NIFTY26D2225750PE", "credit_quantity": 65, "credit_price": 100,
+                 "debit_quantity": 0, "debit_price": 0, "quantity": 65, "net_price": 100}
+        self.assertEqual(position_book_pnl([closed], {}), (650, 0))
+        self.assertEqual(position_book_pnl([closed, still], {"NIFTY26D2225750PE": 120}), (650, 1300))
+
     def test_pnl_pct_buy_and_sell(self):
         self.assertAlmostEqual(_pnl_pct(100, 110, "BUY"), 10.0)
         self.assertAlmostEqual(_pnl_pct(100, 90, "SELL"), 10.0)

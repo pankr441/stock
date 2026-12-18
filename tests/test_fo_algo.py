@@ -197,6 +197,16 @@ class EngineTests(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    def test_the_order_ceiling_still_allows_an_exit(self):
+        tr, _, _ = make_trader()
+        tr.tick()
+        self.assertEqual(len(tr._open()), 1)
+        tr.day.orders = 60
+        self.assertEqual(tr.square_off_all(), 1)
+        self.assertEqual(tr._open(), [])
+        with self.assertRaises(RuntimeError):
+            tr._execute("BUY", "NIFTY26DEC25900CE", 65, 120.0)
+
     def test_order_size_is_capped_at_the_exchange_freeze_quantity(self):
         with patch.object(fo_contracts, "freeze_qty", return_value=65):
             tr, _, _ = make_trader(AlgoConfig(underlyings=("NIFTY 50",), lots=2, max_lots=2))

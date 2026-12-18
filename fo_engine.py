@@ -168,6 +168,7 @@ class AutoTrader:
                 with self._io:
                     self.tick()
                 self.error_streak = 0
+                self.last_error = ""
             except Exception as exc:
                 self.error_streak += 1
                 self.last_error = f"{exc.__class__.__name__}: {str(exc)[:200]}"
@@ -257,10 +258,13 @@ class AutoTrader:
     def square_off_all(self, reason: str = "Manual square-off") -> int:
         n = 0
         with self._io:
-            for p in self._open():
-                ltp = (self.broker.ltp([p.symbol]) or {}).get(p.symbol) or p.last_ltp or p.entry
-                self._close(p, reason, ltp)
-                n += 1
+            for p in list(self._open()):
+                try:
+                    ltp = (self.broker.ltp([p.symbol]) or {}).get(p.symbol) or p.last_ltp or p.entry
+                    self._close(p, reason, ltp)
+                    n += 1
+                except Exception as exc:
+                    self.log("error", f"Exit {p.symbol} failed: {exc}")
         return n
 
     def _close(self, pos: ManagedPosition, reason: str, ltp: float, qty: int | None = None) -> None:
@@ -467,7 +471,7 @@ class AutoTrader:
         """Place one order and wait for it. Returns (filled quantity, average price); unfilled remainders are cancelled."""
         if qty <= 0:
             raise ValueError("Invalid order quantity")
-        if self.day.orders >= HARD_MAX_ORDERS_PER_DAY:
+        if side == "BUY" and self.day.orders >= HARD_MAX_ORDERS_PER_DAY:
             self.halt(f"{HARD_MAX_ORDERS_PER_DAY} orders placed today (safety ceiling)")
             raise RuntimeError("Daily order ceiling reached")
         broker = self.broker

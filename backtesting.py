@@ -213,7 +213,7 @@ def _saved_algo() -> AlgoConfig:
         return default if value in (None, "") else value
 
     return AlgoConfig(
-        lots=int(num("fo_in_lots", 2)), max_lots=int(num("fo_in_max_lots", HARD_MAX_LOTS)),
+        lots=int(num("fo_in_lots", 1)), max_lots=int(num("fo_in_max_lots", HARD_MAX_LOTS)),
         max_open_positions=int(num("fo_in_max_open_positions", 10)), sizing=str(raw.get("fo_sizing") or "fixed"),
         sl_pct=float(num("fo_in_sl_pct", 0) or 0), target_pct=float(num("fo_in_target_pct", 0) or 0),
         trail_activate_pct=float(num("fo_in_trail_activate_pct", 0) or 0), trail_pct=float(num("fo_in_trail_pct", 0) or 0),

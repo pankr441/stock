@@ -874,7 +874,7 @@ def _backtest(cfg, pref, interval) -> None:
     def body():
         client = _client(cfg)
         st.caption("This runs the same rules as the algo. BUY buys a call. SELL buys a put. The opposite tag closes that side and buys the other. "
-                   "The same tag buys again, up to the open-trade cap, at the lots saved in Algo settings (2 lots and 10 trades until you change them). "
+                   "The same tag buys again, up to the open-trade cap, at the lots saved in Algo settings (1 lot and 10 trades until you change them). "
                    "A new trade fills at the next candle's open. Open trades are closed at 15:15. Stops stay off unless you turn them on in Algo settings. "
                    "Option P&L is estimated from index points, because old option prices are not stored.")
         c = st.columns([1, 1, 2])

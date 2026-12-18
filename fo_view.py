@@ -244,7 +244,7 @@ def _algo_cfg(ctx) -> AlgoConfig:
     names = {f.name for f in fields(AlgoConfig)} - {"underlyings", "interval", "no_entry_after", "square_off", "product", "pref", "poll_s"}
     vals = {n: ss.get(f"fo_{n}", getattr(_D, n)) for n in names}
     vals.update({n: bool(ss.get(f"fo_on_{n}", n in _ON_BY_DEFAULT)) for n in _OFF_UNLESS_ON})
-    vals.update(lots=_entered("lots", 2), max_lots=_entered("max_lots", HARD_MAX_LOTS),
+    vals.update(lots=_entered("lots", 1), max_lots=_entered("max_lots", HARD_MAX_LOTS),
                 max_open_positions=_entered("max_open_positions", 10), sl_pct=_entered("sl_pct", 0.0),
                 target_pct=_entered("target_pct", 0.0), trail_activate_pct=_entered("trail_activate_pct", 0.0),
                 trail_pct=_entered("trail_pct", 0.0), cooldown_min_after_loss=_entered("cooldown_min_after_loss", 0))
@@ -483,7 +483,7 @@ def _load_settings(ctx=None) -> None:
         elif key not in st.session_state:
             st.session_state[key] = bool(saved.get(key, True))
     if st.session_state.get("fo_in_lots") in (None, ""):
-        st.session_state["fo_in_lots"] = 2
+        st.session_state["fo_in_lots"] = 1
     if st.session_state.get("fo_in_max_open_positions") in (None, ""):
         st.session_state["fo_in_max_open_positions"] = 10
 
@@ -565,7 +565,7 @@ def _setting_widgets(ctx, trader: AutoTrader) -> None:
     fixed = st.session_state.get("fo_sizing", _D.sizing) == "fixed"
     st.caption("Same number uses the lots box below. Risk uses the % you set in Settings → Risk, and still cannot go above the cap.")
     _blank_number("Lots on each buy", "lots", 1, HARD_MAX_LOTS, 1, disabled=not fixed)
-    st.caption((f"Starts at 2 contracts. 1 contract is {lot} shares." if us else f"Starts at 2 lots. 1 lot of NIFTY is {lot} units.") if fixed
+    st.caption((f"Starts at 1 contract. 1 contract is {lot} shares." if us else f"Starts at 1 lot. 1 lot of NIFTY is {lot} units.") if fixed
                else "Risk mode uses Settings → Risk instead of this box.")
     _blank_number("Never buy more than this many lots", "max_lots", 1, HARD_MAX_LOTS, 1)
     st.caption("Blank means no extra cap. Enter a number to limit one order.")
@@ -606,6 +606,20 @@ def _md_inline(text: str) -> str:
     return "".join(f"<p>{p}</p>" for p in parts)
 
 
+def _order_ipv4() -> str:
+    ip = st.session_state.get("_order_ipv4") or ""
+    if ip:
+        return str(ip)
+    try:
+        import urllib.request
+        ip = urllib.request.urlopen("https://api.ipify.org", timeout=3).read().decode().strip()
+    except Exception:
+        ip = ""
+    if ip:
+        st.session_state["_order_ipv4"] = ip
+    return ip
+
+
 def _status_card(trader: AutoTrader) -> None:
     def body() -> None:
         s = trader.snapshot()
@@ -625,7 +639,12 @@ def _status_card(trader: AutoTrader) -> None:
         checks = s["checks"]
         lines = "".join(f"<div><span>{esc(u)}</span> {esc(checks.get(u) or checks.get('*') or ('waiting for a signal' if running else '-'))}</div>"
                         for u in s["cfg"].underlyings) if running or halted else ""
-        err = f'<div class="er">Last error: {esc(s["last_error"])}</div>' if s["last_error"] else ""
+        err_txt = s["last_error"]
+        if err_txt and ("unregistered IP" in err_txt or "registered IPs" in err_txt):
+            ip = _order_ipv4()
+            if ip:
+                err_txt = f"{err_txt} Save {ip} as the primary IP on the Groww API keys page, then press Stop and Start."
+        err = f'<div class="er">Last error: {esc(err_txt)}</div>' if err_txt else ""
         warn = ('<div class="wn">Exits are handled by this running app. If you close the app or the server stops, open positions are NOT protected.</div>'
                 if running and any(p["status"] == "OPEN" for p in s["positions"]) else "")
         md(f'<div class="fo-status {cls}"><div class="top"><span class="fo-tag {"live" if live else "paper"}">{"Live" if live else "Paper"}</span>'
@@ -652,7 +671,8 @@ def _sync_exec_mode(trader: AutoTrader) -> None:
 def _on_exec_mode() -> None:
     """Paper / Live changed. Refresh the labels only, not the chart."""
     _sync_exec_mode(get_trader())
-    st.rerun(["fo_controls", "fo_top", "fo_side"])
+    st.session_state.pop("fo_groww_sum", None)
+    st.rerun(["fo_controls", "fo_top", "fo_side", "fo_activity"])
 
 
 def _enable_live() -> None:
@@ -728,8 +748,11 @@ def _action_buttons(ctx, trader: AutoTrader) -> None:
         trader.stop()
         st.rerun()
     if c[2].button("⛔ Exit all", width="stretch", key="fo_sq", help="Sell every position the algo or you opened here"):
-        n = trader.square_off_all("Manual square-off")
-        st.toast(f"Exit orders sent for {n} position(s)")
+        try:
+            n = trader.square_off_all("Manual square-off")
+            st.toast(f"Exit orders sent for {n} position(s)")
+        except Exception as exc:
+            st.error(str(exc))
     if c[3].button("Resume", width="stretch", key="fo_resume", disabled=not trader.day.halted, help="Clear a halt caused by repeated errors"):
         trader.resume()
         st.rerun()
@@ -745,18 +768,70 @@ def _friendly(msg: str) -> str:
     return msg
 
 
-def _activity(trader: AutoTrader) -> None:
+def _view_groww(data_broker) -> bool:
+    """The Orders switch. Live shows the Groww account. Paper shows the simulated account."""
+    return getattr(data_broker, "name", "") == "Groww" and str(st.session_state.get("fo_exec_mode") or "").startswith("Live")
+
+
+def _paper_book(trader: AutoTrader) -> dict:
+    """The simulated account only. Live Groww fills are not included."""
+    paper = trader.paper
+    if paper is None:
+        return {"realised": 0.0, "unreal": 0.0, "open": 0, "filled": 0, "orders": 0, "cash": None}
+    pos = paper.positions()
+    ltps = paper.ltp([p.symbol for p in pos]) if pos else {}
+    unreal = sum(((ltps.get(p.symbol) or p.avg) - p.avg) * p.qty for p in pos)
+    orders = paper.orders()
+    filled = sum(1 for o in orders if str(o.status).upper() == "FILLED" and str(o.side).upper() == "BUY")
+    return {"realised": paper.realized, "unreal": unreal, "open": len(pos), "filled": filled,
+            "orders": len(orders), "cash": paper.funds().available}
+
+
+def _groww_summary(data_broker) -> dict | None:
+    ss, now = st.session_state, time.time()
+    hit = ss.get("fo_groww_sum")
+    if hit and now - hit["t"] < 10:
+        return hit
+    try:
+        realised, unreal, opens = data_broker.book_pnl()
+        orders = data_broker.orders()
+        funds = data_broker.funds()
+    except Exception:
+        return None
+    hit = {"t": now, "realised": realised, "unreal": unreal, "open": opens,
+           "orders": len(orders), "filled": sum(1 for o in orders if str(o.status).upper() == "FILLED"),
+           "funds": funds.available, "used": funds.used}
+    ss["fo_groww_sum"] = hit
+    return hit
+
+
+def _activity(trader: AutoTrader, data_broker) -> None:
+    @st.fragment(key="fo_activity")
     def body() -> None:
         s = trader.snapshot()
-        d = s["day"]
+        groww = _view_groww(data_broker)
         c = st.columns(4)
-        kpi(c[0], "Realised today", _inr(d["realized"], True), "after estimated charges", _tone(d["realized"]))
-        kpi(c[1], "Open P&L", _inr(s["unrealized"], True), "unrealised", _tone(s["unrealized"]))
-        kpi(c[2], "Trades today", f"{d['trades']}", "opened by the algo")
-        kpi(c[3], "Orders sent", f"{d['orders']}", "today")
-        ev = pd.DataFrame(s["events"][::-1])
+        if groww:
+            g = _groww_summary(data_broker)
+            if g is None:
+                st.error("Could not load the Groww account.")
+                return
+            kpi(c[0], "Realised today", _inr(g["realised"], True), "Groww account", _tone(g["realised"]))
+            kpi(c[1], "Open P&L", _inr(g["unreal"], True), "Groww, still open", _tone(g["unreal"]))
+            kpi(c[2], "Trades today", f"{g['filled']}", "filled on Groww")
+            kpi(c[3], "Orders", f"{g['orders']}", f"{g['open']} open now")
+            want = "LIVE"
+        else:
+            p = _paper_book(trader)
+            kpi(c[0], "Realised today", _inr(p["realised"], True), "paper, after estimated charges", _tone(p["realised"]))
+            kpi(c[1], "Open P&L", _inr(p["unreal"], True), "paper, unrealised", _tone(p["unreal"]))
+            kpi(c[2], "Trades today", f"{p['filled']}", "opened on paper")
+            kpi(c[3], "Orders sent", f"{p['orders']}", "paper")
+            want = "PAPER"
+        rows = [e for e in s["events"] if e.get("mode", "PAPER") == want][::-1]
+        ev = pd.DataFrame(rows)
         if ev.empty:
-            st.info("Nothing yet. When the algo buys, sells or skips a signal it will appear here, newest first.")
+            st.info("Nothing on this account yet. Buys, sells and skipped signals show here, newest first.")
         else:
             ev["msg"] = ev["msg"].map(_friendly)
             ev["level"] = ev["level"].map(lambda x: _LEVEL_ICON.get(x, ""))
@@ -790,53 +865,57 @@ def _top_strip(trader: AutoTrader, data_broker: GrowwBroker) -> None:
         _refresh_open_prices(trader)
         s = trader.snapshot()
         d = s["day"]
-        pnl = d["realized"] + s["unrealized"]
         state = "Halted" if d["halted"] else "Running" if s["running"] else "Stopped"
-        ss, now = st.session_state, time.time()
-        hit = ss.get("fo_funds")
-        if not hit or now - hit[0] > 20:
-            try:
-                hit = (now, data_broker.funds().available)
-            except Exception:
-                hit = (now, None)
-            ss["fo_funds"] = hit
         c = st.columns(5, gap="small")
-        kpi(c[0], "Orders", "LIVE" if s["mode"] == "LIVE" else "Paper", "real money" if s["mode"] == "LIVE" else "simulated", "down" if s["mode"] == "LIVE" else "flat")
+        groww = _view_groww(data_broker)
+        kpi(c[0], "Orders", "LIVE" if groww else "Paper", "Groww account" if groww else "simulated", "down" if groww else "flat")
         algo_note = "buy switch is off" if s["running"] and not s["cfg"].auto_entry else ("trading by your rules" if s["running"] else "watching only")
         kpi(c[1], "Algo", state, algo_note, "down" if d["halted"] else "up" if s["running"] else "flat")
-        kpi(c[2], "Today's P&L", _inr(pnl, True), "realised + open", _tone(pnl))
-        kpi(c[3], "Trades today", f"{d['trades']}", f"{sum(p['status'] == 'OPEN' for p in s['positions'])} open now")
-        if data_broker.name == "Yahoo":
-            try:
-                cash = trader.broker.funds().available
-            except Exception:
-                cash = None
-            kpi(c[4], "Paper cash", f"${cash:,.0f}" if cash is not None else "-", "simulated")
+        if groww:
+            g = _groww_summary(data_broker)
+            val = None if g is None else g["realised"] + g["unreal"]
+            kpi(c[2], "Groww P&L", _inr(val, True) if val is not None else "-", "real money, realised + open", _tone(val) if val is not None else "flat")
+            kpi(c[3], "Trades today", f"{g['filled']}" if g else "-", f"{g['open']} open now" if g else "could not load")
+            kpi(c[4], "Groww funds", f"₹{g['funds']:,.0f}" if g else "-", "available for F&O" if g else "could not load")
         else:
-            kpi(c[4], "Groww funds", f"₹{hit[1]:,.0f}" if hit[1] is not None else "-", "available for F&O" if hit[1] is not None else "could not load")
+            p = _paper_book(trader)
+            pnl = p["realised"] + p["unreal"]
+            kpi(c[2], "Today's P&L", _inr(pnl, True), "paper, realised + open", _tone(pnl))
+            kpi(c[3], "Trades today", f"{p['filled']}", f"{p['open']} open now")
+            ccy = "$" if data_broker.name == "Yahoo" else "₹"
+            kpi(c[4], "Paper cash", f"{ccy}{p['cash']:,.0f}" if p["cash"] is not None else "-", "simulated")
     body()
 
 
 # ============================================================================= right: Groww-style panel
 def _pos_rows(trader: AutoTrader, source: str, data_broker: GrowwBroker, status: str = "OPEN") -> list[dict]:
     """Rows shaped like Groww's Positions list: contract, B/S, qty, avg, LTP, P&L."""
-    if source == "Algo & paper":
-        out = []
-        for p in trader.snapshot()["positions"]:
-            if p["status"] != status:
-                continue
-            entry, qty = float(p["entry"]), int(p["qty"])
-            if status == "OPEN":
-                ltp = float(p["last_ltp"] or entry)
-                pnl = (ltp - entry) * qty
-            else:
+    if source != "groww":
+        paper = trader.paper
+        snap = {p["symbol"]: p for p in trader.snapshot()["positions"]}
+        if status != "OPEN":
+            symbols = {o.symbol for o in paper.orders()} if paper is not None else set()
+            out = []
+            for p in snap.values():
+                if p["status"] != "CLOSED" or p["symbol"] not in symbols:
+                    continue
+                entry, qty = float(p["entry"]), int(p["qty"])
                 ltp = float(p["exit_price"] if p.get("exit_price") is not None else entry)
                 pnl = float(p["pnl"] if p.get("pnl") is not None else (ltp - entry) * qty)
-            out.append(dict(symbol=p["symbol"], side="BUY" if qty >= 0 else "SELL", qty=abs(qty), entry=entry, ltp=ltp,
-                            pnl=pnl, sl=p.get("sl"), target=p.get("target") or None,
-                            note=p["source"] + ("" if p.get("managed", True) else " · unmanaged"),
-                            why=p.get("exit_reason") or "", kind=p.get("kind") or ""))
-        return out
+                out.append(dict(symbol=p["symbol"], side="BUY" if qty >= 0 else "SELL", qty=abs(qty), entry=entry, ltp=ltp,
+                                pnl=pnl, sl=p.get("sl"), target=p.get("target") or None,
+                                note="paper", why=p.get("exit_reason") or "", kind=p.get("kind") or ""))
+            return out
+        held = paper.positions() if paper is not None else []
+        ltps = paper.ltp([p.symbol for p in held]) if held else {}
+        rows = []
+        for p in held:
+            extra = snap.get(p.symbol) or {}
+            ltp = float(ltps.get(p.symbol) or p.avg)
+            rows.append(dict(symbol=p.symbol, side="BUY" if p.qty >= 0 else "SELL", qty=abs(int(p.qty)), entry=float(p.avg),
+                             ltp=ltp, pnl=(ltp - p.avg) * p.qty, sl=extra.get("sl"), target=extra.get("target") or None,
+                             note="paper", why="", kind=extra.get("kind") or ""))
+        return rows
     if status != "OPEN":
         return []
     pos = data_broker.positions()
@@ -887,12 +966,9 @@ def _pos_card_html(row: dict, closed: bool = False) -> str:
 
 
 def _positions_tab(trader: AutoTrader, data_broker: GrowwBroker) -> None:
-    if data_broker.name == "Yahoo":
-        source = "Algo & paper"
-    else:
-        source = st.radio("Show", ["Algo & paper", "My Groww account"], horizontal=True, key="fo_src", label_visibility="collapsed")
+    source = "groww" if _view_groww(data_broker) else "paper"
     status = "OPEN"
-    if source == "Algo & paper":
+    if source != "groww":
         status = st.radio("Status", ["Open", "Closed"], horizontal=True, key="fo_pos_status", label_visibility="collapsed")
         status = "OPEN" if status == "Open" else "CLOSED"
     try:
@@ -907,7 +983,7 @@ def _positions_tab(trader: AutoTrader, data_broker: GrowwBroker) -> None:
        f'<div class="v {_tone(total)}">{esc(_inr(total, True))}</div><div class="s">{esc(sub)}</div></div>')
     if not rows:
         msg = "No open positions." if status == "OPEN" else "No closed positions today."
-        if source != "Algo & paper" and status == "OPEN":
+        if source == "groww" and status == "OPEN":
             msg += " Your Groww F&O account has none."
         st.info(msg)
         return
@@ -920,10 +996,16 @@ def _positions_tab(trader: AutoTrader, data_broker: GrowwBroker) -> None:
             md(_pos_card_html(row))
         with right:
             if st.button("Exit", width="stretch", key=f"fo_x_{source}_{i}_{row['symbol']}"):
-                st.toast(trader.exit_symbol(row["symbol"]))
+                try:
+                    st.toast(trader.exit_symbol(row["symbol"]))
+                except Exception as exc:
+                    st.error(str(exc))
     if status == "OPEN" and st.button("Exit all", width="stretch", key=f"fo_exit_all_{source}"):
         for row in rows:
-            st.toast(trader.exit_symbol(row["symbol"]))
+            try:
+                st.toast(trader.exit_symbol(row["symbol"]))
+            except Exception as exc:
+                st.error(f"{row['symbol']}: {exc}")
 
 
 def _order_status_view(status: str) -> tuple[str, str]:
@@ -1022,12 +1104,9 @@ def _order_card_html(o) -> str:
 
 
 def _orders_tab(trader: AutoTrader, data_broker: GrowwBroker) -> None:
-    if data_broker.name == "Yahoo":
-        source = "Algo & paper"
-    else:
-        source = st.radio("Show", ["Algo & paper", "My Groww account"], horizontal=True, key="fo_src_o", label_visibility="collapsed")
+    source = "groww" if _view_groww(data_broker) else "paper"
     try:
-        broker = (trader.paper if source == "Algo & paper" else data_broker)
+        broker = data_broker if source == "groww" else trader.paper
         orders = broker.orders() if broker else []
     except Exception as exc:
         st.error(f"Could not load orders: {exc}")
@@ -1038,10 +1117,10 @@ def _orders_tab(trader: AutoTrader, data_broker: GrowwBroker) -> None:
     shown = [o for o in orders if want is None or str(o.status).upper() == want]
     buy, sell = _first_buy_sell(orders)
     nifty_line = " · ".join(x for x in (buy, sell) if x) or "no filled NIFTY strikes yet"
-    book = "Paper" if trader.mode != "LIVE" else "Live"
+    book = "Groww" if source == "groww" else "Paper"
     md(f'<div class="gp-sum"><div class="l">Orders</div>'
        f'<div class="v flat">{len(shown)}</div>'
-       f'<div class="s">{esc(book)} · {esc(filt.lower())} · {esc(source)}</div>'
+       f'<div class="s">{esc(book)} · {esc(filt.lower())}</div>'
        f'<div class="s" style="margin-top:6px;font-size:.92rem;color:var(--txt)">'
        f'<b>NIFTY</b> {esc(nifty_line)}</div></div>')
     if not shown:
@@ -1066,7 +1145,7 @@ def _orders_tab(trader: AutoTrader, data_broker: GrowwBroker) -> None:
 
 
 def _funds_tab(trader: AutoTrader, data_broker: GrowwBroker, client) -> None:
-    if data_broker.name != "Yahoo":
+    if _view_groww(data_broker):
         try:
             f = data_broker.funds()
             c = st.columns(2)
@@ -1074,7 +1153,7 @@ def _funds_tab(trader: AutoTrader, data_broker: GrowwBroker, client) -> None:
             kpi(c[1], "Groww · margin used", f"₹{f.used:,.0f}", "")
         except Exception as exc:
             st.error(f"Could not load Groww funds: {exc}")
-    if trader.paper:
+    elif trader.paper:
         pf = trader.paper.funds()
         c = st.columns(2)
         kpi(c[0], "Paper · cash", f"{_ccy()}{pf.available:,.0f}", "simulated")
@@ -1082,7 +1161,6 @@ def _funds_tab(trader: AutoTrader, data_broker: GrowwBroker, client) -> None:
         if st.button("Reset paper account", key="fo_reset_paper"):
             trader.paper.restore({"cash": trader.paper.start_cash, "start_cash": trader.paper.start_cash, "realized": 0.0, "pos": {}, "orders": []})
             st.rerun()
-    if data_broker.name == "Yahoo":
         return
     with st.expander("Test account access (read-only)"):
         if st.button("Run read-only test", key="fo_test"):
@@ -1404,7 +1482,7 @@ def render(ctx) -> None:
         with t_algo:
             _controls(ctx, trader, client)
         with t_log:
-            _activity(trader)
+            _activity(trader, data_broker)
         if not us:
             with t_oci:
                 oci_view.render(ctx, auto_refresh=False)

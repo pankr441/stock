@@ -4,6 +4,7 @@ The login survives a browser refresh: the connected client is kept in the server
 the credentials are stored in Windows Credential Manager so a fresh start or the daily 6 AM token expiry logs in again by itself.
 """
 import json
+import socket
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
@@ -17,6 +18,25 @@ TOTP_FLOW = "TOTP token (no expiry)"
 _FIELDS = ("g_key", "g_secret", "g_totp_secret")
 _SERVICE, _USER = "market-signals-groww", "login"
 _IST = ZoneInfo("Asia/Kolkata")
+
+
+def _groww_on_ipv4() -> None:
+    """Groww checks the address an order comes from. This PC also has IPv6, and requests prefers it, so an order left as a different address than the IPv4 saved on the API key."""
+    orig = getattr(socket, "_groww_getaddrinfo", None)
+    if orig is None:
+        orig = socket.getaddrinfo
+        socket._groww_getaddrinfo = orig  # type: ignore[attr-defined]
+
+    def _gai(host, port, family=0, type=0, proto=0, flags=0):
+        name = host.decode() if isinstance(host, (bytes, bytearray)) else host
+        if name and str(name).endswith("groww.in"):
+            family = socket.AF_INET
+        return orig(host, port, family, type, proto, flags)
+
+    socket.getaddrinfo = _gai
+
+
+_groww_on_ipv4()
 
 
 # ----------------------------------------------------------------------------- saved credentials (Windows Credential Manager)

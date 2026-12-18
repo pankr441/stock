@@ -45,6 +45,31 @@ def _num(x, default=None):
         return default
 
 
+def _net_qty(r: dict) -> float:
+    qty = _num(r.get("quantity"))
+    if qty is None:
+        qty = (_num(r.get("credit_quantity"), 0) or 0) - (_num(r.get("debit_quantity"), 0) or 0)
+    return qty or 0
+
+
+def position_book_pnl(rows: list[dict], ltps: dict[str, float]) -> tuple[float, float]:
+    """(closed profit, open profit). Groww sends quantities and prices, not a profit figure."""
+    closed_pnl = open_pnl = 0.0
+    for r in rows:
+        bought, sold = _num(r.get("credit_quantity"), 0) or 0, _num(r.get("debit_quantity"), 0) or 0
+        buy_px, sell_px = _num(r.get("credit_price"), 0) or 0, _num(r.get("debit_price"), 0) or 0
+        closed = min(bought, sold)
+        if closed:
+            closed_pnl += (sell_px - buy_px) * closed
+        qty = _net_qty(r)
+        px = ltps.get(str(r.get("trading_symbol") or ""))
+        if not qty or not px:
+            continue
+        avg = _num(r.get("net_price")) or (buy_px if qty > 0 else sell_px)
+        open_pnl += (px - float(avg)) * qty
+    return closed_pnl, open_pnl
+
+
 def _first(d: dict, *keys, default=None):
     for k in keys:
         if d.get(k) not in (None, ""):
@@ -121,6 +146,14 @@ class GrowwBroker:
             avg = _num(r.get("net_price")) or _num(r.get("credit_price" if qty > 0 else "debit_price"), 0.0)
             out.append(BrokerPosition(str(r.get("trading_symbol", "")), int(qty), float(avg or 0), None, str(r.get("product") or "MIS")))
         return out
+
+    def book_pnl(self) -> tuple[float, float, int]:
+        """Groww F&O profit: closed, still open, and how many contracts are open."""
+        resp = self.client.get_positions_for_user(segment=self._seg, timeout=10) or {}
+        rows = resp.get("positions") or []
+        symbols = [str(r.get("trading_symbol") or "") for r in rows if _net_qty(r)]
+        closed_pnl, open_pnl = position_book_pnl(rows, self.ltp([s for s in symbols if s]) if symbols else {})
+        return closed_pnl, open_pnl, sum(1 for r in rows if _net_qty(r))
 
     def _order(self, r: dict) -> BrokerOrder:
         qty = int(_num(r.get("quantity"), 0) or 0)
