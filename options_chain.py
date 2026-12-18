@@ -253,6 +253,8 @@ def _fetch_yahoo(cfg: AppConfig, expiry: date) -> ChainSnapshot:
             f"{kind}_bid_qty": np.nan, f"{kind}_ask_qty": np.nan, f"{kind}_chg_pct": f.get("percentChange", np.nan)},
             index=f.index)
         out[kind][f"{kind}_delta"] = [bs_delta(spot, k, years, v, kind.upper(), rate=0.045) for k, v in zip(f.index, iv)]
+        right = "C" if kind == "ce" else "P"
+        out[kind][f"{kind}_sym"] = [f"{sym}|{expiry.isoformat()}|{right}|{float(k):.4f}" for k in f.index]
         last_trade[kind] = f["lastTradeDate"]
     df = out["ce"].join(out["pe"], how="inner").sort_index()
     if df.empty:
@@ -313,7 +315,7 @@ def display_table(snap: ChainSnapshot, cfg: AppConfig, width: int = 8) -> pd.Dat
 
 
 def recommend_strike(snap: ChainSnapshot | None, direction: str, plan: TradePlan, spot: float,
-                     cfg: AppConfig) -> tuple[Recommendation | None, str]:
+                     cfg: AppConfig, score: float | None = None) -> tuple[Recommendation | None, str]:
     """(recommendation, "") or (None, why not). Only for reliable, fresh, consistent chain data."""
     oc: OptionsConfig = cfg.options
     if snap is None:
@@ -330,7 +332,10 @@ def recommend_strike(snap: ChainSnapshot | None, direction: str, plan: TradePlan
     rate = 0.045 if cfg.data.market == "US" else 0.065
     expiry_dt = datetime.combine(snap.expiry, datetime.min.time()) + timedelta(minutes=close_minutes(cfg.data))
     years = max((expiry_dt - now_local(cfg.data)).total_seconds(), 0) / (365 * 86400)
-    best, best_gap = None, 9.0
+    # Moneyness by |delta|: in the money 0.60–1.00, at the money about 0.50, out of the money 0.40 or less.
+    # A strong setup buys in the money, near 0.70. Anything else buys at the money.
+    strong = score is not None and score >= cfg.signal.strong_threshold
+    rows = []
     for off in range(-3, 4):
         k = round(snap.atm + off * snap.step, 4)
         if k not in snap.df.index:
@@ -347,20 +352,24 @@ def recommend_strike(snap: ChainSnapshot | None, direction: str, plan: TradePlan
             delta = bs_delta(snap.spot, k, years, r[f"{p}_iv"], kind, rate)
         if pd.isna(delta):
             continue
-        gap = abs(abs(float(delta)) - oc.target_delta)
-        if gap < best_gap or (gap == best_gap and best and vol > best[1]["vol"]):
-            best, best_gap = (k, {"ltp": float(ltp), "oi": oi, "vol": vol, "delta": abs(float(delta)), "iv": r[f"{p}_iv"]}), gap
-    if best is None:
+        rows.append((k, {"ltp": float(ltp), "oi": oi, "vol": vol, "delta": abs(float(delta)), "iv": r[f"{p}_iv"]}))
+    if not rows:
         return None, "No strike passes the liquidity filters (premium, OI, volume, spread)"
-    k, v = best
+    itm = [row for row in rows if 0.60 <= row[1]["delta"] <= 1.0]
+    if strong and itm:
+        aim, pool = 0.70, itm
+    else:
+        aim, pool = oc.target_delta, rows
+    k, v = min(pool, key=lambda row: (abs(row[1]["delta"] - aim), -row[1]["vol"]))
     d = v["delta"]
+    band = "In the money" if d >= 0.60 else "Out of the money" if d <= 0.40 else "At the money"
     sl = max(v["ltp"] - d * plan.risk_pts, 0.01)
     rec = Recommendation(
         kind=kind, strike=k, moneyness=moneyness(k, snap.atm, kind), ltp=v["ltp"], delta=d,
         iv=None if v["iv"] is None or pd.isna(v["iv"]) else float(v["iv"]), oi=v["oi"], volume=v["vol"],
         lot_cost=v["ltp"] * cfg.risk.lot_size, sl_premium=round(sl, 2),
         t1_premium=round(v["ltp"] + d * abs(plan.t1 - plan.entry), 2), t2_premium=round(v["ltp"] + d * abs(plan.t2 - plan.entry), 2),
-        reasons=[f"Delta {d:.2f} is closest to the {oc.target_delta:.2f} target", f"OI {v['oi']:,} and volume {v['vol']:,} pass liquidity filters",
+        reasons=[f"{band}. Delta {d:.2f} is the closest to {aim:.2f}.", f"OI {v['oi']:,} and volume {v['vol']:,} pass liquidity filters",
                  "Premium levels are delta-based estimates (ignore gamma/theta/IV changes)"]
         + (["Data is delayed - treat prices as indicative"] if snap.delayed else []))
     return rec, ""

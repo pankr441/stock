@@ -319,6 +319,23 @@ class AutoTrader:
                 return side, f"strat:{sc.index[i]}", abs(float(sc.iloc[i])), bars_ago
         return None
 
+    def _old_tag(self, a) -> str:
+        """A BUY or SELL still painted on the chart, but too old for a new buy."""
+        d = getattr(a, "d", None)
+        if d is None or "strat_score" not in getattr(d, "columns", []):
+            return ""
+        sc = d["strat_score"]
+        start = self.cfg.max_signal_age_bars + 1
+        for bars_ago in range(start, start + 12):
+            i = len(sc) - 1 - bars_ago
+            if i < 1:
+                break
+            side = strat_cross(float(sc.iloc[i - 1]), float(sc.iloc[i]))
+            if side:
+                word = "BUY" if side == "CE" else "SELL"
+                return f"{word} is on an older candle. It buys only the tag on the candle that just closed."
+        return ""
+
     def _strat_plan(self, side: str, a) -> TradePlan | None:
         plan = getattr(a.decision, "plan", None)
         if plan is not None and plan.direction == side:
@@ -351,7 +368,7 @@ class AutoTrader:
             elif dec.action in ("CE", "PE") and not hits:
                 self.checks[label] = "Signal has no trade plan"
             if not hits and dec.action not in ("CE", "PE"):
-                self.checks[label] = "No BUY, SELL, BUY CE, or BUY PE"
+                self.checks[label] = self._old_tag(a) or "No BUY, SELL, BUY CE, or BUY PE"
             for action, score, ago, sig, plan, name in hits:
                 if self._ready_for(label, action) == "stuck":
                     break
@@ -392,7 +409,7 @@ class AutoTrader:
                 return False
         try:
             snap = self.chain_fn(label, self.cfg.avoid_expiry_day)
-            rec, msg = recommend_strike(snap, plan.direction, plan, a.price, app_cfg)
+            rec, msg = recommend_strike(snap, plan.direction, plan, a.price, app_cfg, score)
         except Exception as exc:
             self.checks[label] = f"Options chain unavailable: {str(exc)[:80]}"
             return False

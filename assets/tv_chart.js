@@ -438,13 +438,22 @@ function bucket(st, now) {
 function nudge(st, px) {
   paintPrice(px, st.data && st.data.prev_close);
   const bar = st.lastBar;
-  if (!bar || !st.candle) return;
+  if (!bar || !st.candle || !st.chart) return;
+  const ps = st.chart.priceScale("right");
+  let held = null;
+  try { held = ps.getVisibleRange(); } catch (e) { held = null; }
+  // A tick inside the picture must not slide every candle. Lock the scale, and only widen it on a breakout.
+  try { ps.applyOptions({ autoScale: false }); } catch (e) { /* scale busy */ }
   const open = bucket(st, exchangeNow(st));
   const rolled = open > bar.time;
   const next = rolled
     ? { time: open, open: px, high: px, low: px, close: px }
     : { time: bar.time, open: bar.open, high: Math.max(bar.high, px), low: Math.min(bar.low, px), close: px };
   try { st.candle.update(next); } catch (e) { return; }
+  if (held && held.to > held.from && (px < held.from || px > held.to)) {
+    const pad = (held.to - held.from) * 0.06;
+    try { ps.setVisibleRange({ from: Math.min(held.from, px - pad), to: Math.max(held.to, px + pad) }); } catch (e) { /* scale busy */ }
+  }
   if (rolled && st.chart) {
     const ts = st.chart.timeScale();
     const before = ts.getVisibleLogicalRange();

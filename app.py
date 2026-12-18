@@ -27,7 +27,9 @@ _LOGO = ('<svg width="20" height="20" viewBox="0 0 20 20" fill="none"><path d="M
 def build_pages(market_key: str) -> dict[str, list]:
     P = lambda fn, title, icon, path, **kw: st.Page(fn, title=title, icon=f":material/{icon}:", url_path=path, **kw)
     return {
-        "Trade": [P(pg.stocks, "Stocks", "candlestick_chart", "stocks"), P(pg.fo_trading, "F&O Trading", "bolt", "fo-trading")] if market_key == "IN" and MARKETS[market_key].has_groww else [],
+        "Trade": ([P(pg.stocks, "Stocks", "candlestick_chart", "stocks"), P(pg.fo_trading, "F&O Trading", "bolt", "fo-trading")]
+                  if market_key == "IN" and MARKETS[market_key].has_groww else
+                  [P(pg.fo_trading, "F&O Trading", "bolt", "fo-trading")] if market_key == "US" else []),
         "Market": [P(pg.home, "Live Signal", "sensors", "live-signal", default=True)]
                   + ([P(pg.market_intel, "Market Overview", "hub", "market-intelligence"), P(pg.option_chain_intel, "Option Chain Intelligence", "query_stats", "option-chain-intelligence"),
                       P(pg.benchmark, "Quick Checklist", "checklist", "benchmark-call-put")]
@@ -94,7 +96,7 @@ with st.sidebar:
         groww_panel.render_sidebar()
     md(f'<div class="foot">Educational use only - not investment advice'
        f'{" and not SEBI-registered advice" if market_key == "IN" else ""}. Signals and predictions can be wrong. '
-       'Real orders are sent from Stocks, and from F&O Trading after you arm Live mode.</div>')
+       f'{"US F&O is paper only. No US broker is connected." if market_key == "US" else "Real orders are sent from Stocks, and from F&O Trading after you arm Live mode."}</div>')
 
 st.session_state["_ctx"] = build_context(market_key, underlying, interval, pref, refresh, view)
 current.run()

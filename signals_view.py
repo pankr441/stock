@@ -220,7 +220,7 @@ def _trade_context(a: Analysis, cfg: AppConfig, client) -> TradeContext:
         return TradeContext()
     live_like = a.md.status in ("LIVE", "DELAYED")
     snap, chain_msg = _chain(cfg, client) if live_like else (None, "Market closed")
-    rec, rec_msg = oc.recommend_strike(snap, p.direction, p, a.price, cfg) if live_like else (None, "Market closed")
+    rec, rec_msg = oc.recommend_strike(snap, p.direction, p, a.price, cfg, a.decision.score) if live_like else (None, "Market closed")
     if live_like and snap is None:
         rec_msg = chain_msg
     premium = rec.ltp if rec else estimate_premium(p.entry, cfg.risk)
@@ -795,7 +795,7 @@ def _options(cfg, pref, interval) -> None:
             a = analyze(pref, client_token(client), interval, cfg, _client=client)
             p = a.decision.plan
             if p and a.md.status != "HISTORICAL":
-                rec, why = oc.recommend_strike(snap, p.direction, p, a.price, cfg)
+                rec, why = oc.recommend_strike(snap, p.direction, p, a.price, cfg, a.decision.score)
                 if rec:
                     kname = call if rec.kind == "CE" else put
                     iv = f"{rec.iv:.1f}%" if rec.iv is not None else "n/a"

@@ -37,8 +37,12 @@ def _word(label: str) -> str:
 
 def fo_trading() -> None:
     c = _ctx()
-    page_header("F&O Trading", "Groww account, option chain and the algo. Paper until you arm Live mode.",
-                pill("Paper by default", "acc") + pill("Manual always available", "flat"))
+    if c.market_key == "US":
+        page_header("F&O Trading", "US options on paper, with the same algo as India. No real US orders.",
+                    pill("Paper only", "acc") + pill("Same BUY / SELL rules", "flat"))
+    else:
+        page_header("F&O Trading", "Groww account, option chain and the algo. Paper until you arm Live mode.",
+                    pill("Paper by default", "acc") + pill("Manual always available", "flat"))
     fo_view.render(c)
 
 

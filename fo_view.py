@@ -21,9 +21,9 @@ from data_provider import cached_recent, client_token, market_open, now_local
 from live_stream import feed_status, get_hub, tick_candles
 from quote_board import QuoteBoard
 from fo_algo import HARD_MAX_LOTS, AlgoConfig
-from fo_broker import GrowwBroker
+from fo_broker import ChainQuoteBroker, GrowwBroker
 from groww_panel import groww_pin_ready, save_groww_pin, verify_groww_pin
-from fo_engine import AutoTrader, make_analysis_fn, make_chain_fn
+from fo_engine import EVENT_FILE, STATE_FILE, AutoTrader, make_analysis_fn, make_chain_fn
 from signal_engine import strat_cross
 from markets import MARKETS, Underlying, build_config
 import oci_view
@@ -140,10 +140,28 @@ def get_board() -> QuoteBoard:
     return QuoteBoard()
 
 
+def live_quotes() -> QuoteBoard:
+    """The running app keeps the first QuoteBoard. Drop it when the class has gained methods."""
+    board = get_board()
+    if hasattr(board, "follow"):
+        return board
+    get_board.clear()
+    return get_board()
+
+
 @st.cache_resource
 def get_trader() -> AutoTrader:
     dc = DataConfig()
     return AutoTrader(lambda: now_local(dc), market_open)
+
+
+@st.cache_resource
+def get_us_trader() -> AutoTrader:
+    """Separate paper book so a US trade never mixes with the Indian Groww book."""
+    us = MARKETS["US"]
+    dc = DataConfig(market="US", tz=us.tz, tz_label=us.tz_label, session_open=us.open, session_close=us.close, currency="$")
+    return AutoTrader(lambda: now_local(dc), market_open, state_file=STATE_FILE.with_name("fo_state_us.json"),
+                      event_file=EVENT_FILE.with_name("fo_events_us.jsonl"))
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -184,27 +202,32 @@ def _fo_underlyings(rows: list[tuple[str, str, int]]) -> list:
     return out
 
 
-def _catalog() -> list:
+def _catalog(ctx=None) -> list:
+    if ctx is not None and getattr(ctx, "market_key", "IN") == "US":
+        return list(MARKETS["US"].underlyings)
     rows = fo_contracts.fno_names() or _fallback_rows()
     names = _fo_underlyings(rows)
     return names or list(MARKETS["IN"].underlyings)
 
 
-def _choice_labels() -> list[str]:
-    return [u.label for u in _catalog()]
+def _choice_labels(ctx=None) -> list[str]:
+    return [u.label for u in _catalog(ctx)]
 
 
-def _underlying(label: str):
-    for u in _catalog():
+def _underlying(label: str, ctx=None):
+    for u in _catalog(ctx):
         if u.label == label:
             return u
     raise KeyError(label)
 
 
 def _cfg_for(ctx, label: str):
-    """Instrument defaults for this index with the user's indicator / signal / risk settings on top."""
-    base = build_config(MARKETS["IN"], _underlying(label))
+    """Instrument defaults for this name, with the user's signal settings on top."""
+    us = getattr(ctx, "market_key", "IN") == "US"
+    base = build_config(MARKETS["US" if us else "IN"], _underlying(label, ctx))
     c = ctx.cfg
+    if us:
+        return replace(base, signal=c.signal, indicators=c.indicators, patterns=c.patterns, sr=c.sr)
     lot = fo_contracts.lot_size(base.data.groww_trading_symbol, now_local(base.data).date(), base.data.groww_exchange) or base.risk.lot_size
     risk = replace(c.risk, lot_size=lot, atm_premium_pct=base.risk.atm_premium_pct)
     return replace(base, signal=c.signal, indicators=c.indicators, patterns=c.patterns, sr=c.sr, risk=risk, costs=c.costs)
@@ -220,13 +243,19 @@ def _algo_cfg(ctx) -> AlgoConfig:
     ss = st.session_state
     names = {f.name for f in fields(AlgoConfig)} - {"underlyings", "interval", "no_entry_after", "square_off", "product", "pref", "poll_s"}
     vals = {n: ss.get(f"fo_{n}", getattr(_D, n)) for n in names}
-    vals.update({n: bool(ss.get(f"fo_on_{n}", False)) for n in _OFF_UNLESS_ON})
+    vals.update({n: bool(ss.get(f"fo_on_{n}", n == "auto_entry")) for n in _OFF_UNLESS_ON})
     vals.update(lots=_entered("lots", 2), max_lots=_entered("max_lots", HARD_MAX_LOTS),
                 max_open_positions=_entered("max_open_positions", 10), sl_pct=_entered("sl_pct", 0.0),
                 target_pct=_entered("target_pct", 0.0), trail_activate_pct=_entered("trail_activate_pct", 0.0),
                 trail_pct=_entered("trail_pct", 0.0), cooldown_min_after_loss=_entered("cooldown_min_after_loss", 0))
-    chosen = [x for x in (ss.get("fo_underlyings") or ["NIFTY 50"]) if x in set(_choice_labels())]
-    return replace(_D, underlyings=tuple(chosen), interval=ctx.interval, pref=ctx.pref, **vals)
+    us = ctx.market_key == "US"
+    labels = _choice_labels(ctx)
+    key = "fo_underlyings_us" if us else "fo_underlyings"
+    default = [labels[0]] if us and labels else ["NIFTY 50"]
+    chosen = [x for x in (ss.get(key) or default) if x in set(labels)]
+    if us and not chosen:
+        chosen = default
+    return replace(_D, underlyings=tuple(chosen), interval=ctx.interval, pref="yahoo" if us else ctx.pref, **vals)
 
 
 def _chain_gate(label: str, direction: str) -> tuple[bool, str]:
@@ -235,8 +264,12 @@ def _chain_gate(label: str, direction: str) -> tuple[bool, str]:
     return oci_view.get_service().confirms(direction)
 
 
+def _ccy() -> str:
+    return st.session_state.get("fo_ccy", "₹")
+
+
 def _inr(x: float, sign: bool = False) -> str:
-    return f"{'+' if sign and x > 0 else ''}{'-' if x < 0 else ''}₹{abs(x):,.0f}"
+    return f"{'+' if sign and x > 0 else ''}{'-' if x < 0 else ''}{_ccy()}{abs(x):,.0f}"
 
 
 def _tone(x: float) -> str:
@@ -283,7 +316,7 @@ def _keep_quotes(client, exchange: str, symbol: str) -> None:
     @st.fragment(run_every=4)
     def body() -> None:
         if client is not None and symbol:
-            get_board().watch(client, exchange, symbol)
+            live_quotes().watch(client, exchange, symbol)
     body()
 
 
@@ -294,7 +327,8 @@ def _chart_block(ctx, label: str, cfg, client, trader: AutoTrader, price_slot) -
     def body() -> None:
         try:
             bias = oci_view.get_service().option_bias(INTERVAL_MINUTES[ctx.interval]) if label == "NIFTY 50" else None
-            a = analyze(ctx.pref, client_token(client), ctx.interval, cfg, _client=client, option_bias=bias)
+            pref = ctx.pref if cfg.data.groww_enabled else "yahoo"
+            a = analyze(pref, client_token(client), ctx.interval, cfg, _client=client, option_bias=bias)
         except Exception as exc:
             st.error(f"Market data unavailable: {exc}")
             return
@@ -304,7 +338,11 @@ def _chart_block(ctx, label: str, cfg, client, trader: AutoTrader, price_slot) -
         key = f"groww:{cfg.data.groww_trading_symbol}" if use_groww else cfg.data.yahoo_symbol
         if is_open and use_groww:
             hub.watch_groww(key, client, cfg.data.groww_exchange, cfg.data.groww_trading_symbol)
+        elif is_open and cfg.data.yahoo_symbol:
+            hub.watch_yahoo(key)
         now_ts = time.time()
+        # Only Groww ticks are folded into new candles. Yahoo ticks update the current candle in place,
+        # so a delayed candle and a live tick are not redrawn on top of each other.
         ticks = hub.ticks(key, since=now_ts - 8 * 3600) if is_open and use_groww else []
         last = hub.last(key) if is_open and use_groww else None
         status, detail = feed_status(last.ts if last else None, is_open, now_ts, bool(hub.error(key)))
@@ -314,23 +352,26 @@ def _chart_block(ctx, label: str, cfg, client, trader: AutoTrader, price_slot) -
             extra = a.forming[["Open", "High", "Low", "Close"]]
         price = last.price if last else a.price
         try:
-            minutes = cached_recent(ctx.pref, client_token(client), "1m", 1200, cfg.data, _client=client).df
+            minutes = cached_recent(pref, client_token(client), "1m", 1200, cfg.data, _client=client).df
         except Exception:
             minutes = None
         chg = price - a.prev_close
         pct = chg / a.prev_close * 100 if a.prev_close else 0.0
-        quote_url = ""
+        quote_url, index_symbol = "", cfg.data.groww_trading_symbol
         if use_groww:
-            quote_url = get_board().watch(client, cfg.data.groww_exchange, cfg.data.groww_trading_symbol)
+            quote_url = live_quotes().watch(client, cfg.data.groww_exchange, cfg.data.groww_trading_symbol)
+        elif cfg.data.yahoo_symbol:
+            quote_url = live_quotes().follow(cfg.data.yahoo_symbol)
+            index_symbol = cfg.data.yahoo_symbol
         tone = "#22c55e" if chg >= 0 else "#ef4444"
-        price_slot.html(f'<div class="fo-px">{esc(label)} &nbsp; ₹<span id="fo-live-px">{price:,.2f}</span> &nbsp; '
+        price_slot.html(f'<div class="fo-px">{esc(label)} &nbsp; {_ccy()}<span id="fo-live-px">{price:,.2f}</span> &nbsp; '
                         f'<span id="fo-live-ch" data-prev="{a.prev_close or 0}" style="color:{tone}">{chg:+,.2f} ({pct:+.2f}%)</span></div>')
         dec = a.decision
         plan = dec.plan if status in ("LIVE", "QUIET") else None
         show = chart_show(f"fo_{label}", cfg.indicators.ema_periods)
         render_tv_chart(tv_payload(a.d, extra, cfg, a.interval_min, a.levels, plan, dec.signal_time, price, a.prev_close,
                                    ctx.view["bars"], height=470, minutes=minutes, quote_url=quote_url,
-                                   index_symbol=cfg.data.groww_trading_symbol, show=show), key=f"fo_tv_{label}")
+                                   index_symbol=index_symbol, show=show), key=f"fo_tv_{label}")
         if detail:
             st.caption(detail)
         _signal_card(a, label, trader)
@@ -391,7 +432,7 @@ def _setting_names() -> list[str]:
     return [f.name for f in fields(AlgoConfig) if f.name not in _SETTINGS_SKIP]
 
 
-def _load_settings() -> None:
+def _load_settings(ctx=None) -> None:
     """Put the last saved choices into the session once. Number boxes stay empty until the user types."""
     saved = {}
     try:
@@ -409,6 +450,12 @@ def _load_settings() -> None:
             known = set(_choice_labels())
             picked = [x for x in (saved.get("fo_underlyings") or ["NIFTY 50"]) if x in known]
             st.session_state["fo_underlyings"] = picked or ["NIFTY 50"]
+        if "fo_underlyings_us" not in st.session_state:
+            us_labels = _choice_labels(ctx) if ctx is not None and ctx.market_key == "US" else []
+            kept = [x for x in (saved.get("fo_underlyings_us") or []) if not us_labels or x in us_labels]
+            st.session_state["fo_underlyings_us"] = kept or ([us_labels[0]] if us_labels else [])
+        if "fo_u_us" not in st.session_state and saved.get("fo_u_us"):
+            st.session_state["fo_u_us"] = saved["fo_u_us"]
         for name in _OPTIONAL_NUMBERS:
             key = f"fo_in_{name}"
             if key not in st.session_state and saved.get(key) not in (None, ""):
@@ -416,8 +463,12 @@ def _load_settings() -> None:
         for name in _OFF_UNLESS_ON:
             key = f"fo_on_{name}"
             if key not in st.session_state:
-                st.session_state[key] = bool(saved.get(key, False))
+                # Buy as soon as a tag appears starts on for India and the US. The other switches stay off.
+                st.session_state[key] = bool(saved[key]) if key in saved else name == "auto_entry"
         st.session_state["_fo_settings_loaded"] = True
+    # The buy switch used to be saved off. Turn it on once, then a later choice to switch it off is kept.
+    if not saved.get("_buy_default_on"):
+        st.session_state["fo_on_auto_entry"] = True
     if st.session_state.get("fo_in_lots") in (None, ""):
         st.session_state["fo_in_lots"] = 2
     if st.session_state.get("fo_in_max_open_positions") in (None, ""):
@@ -430,11 +481,16 @@ def _save_settings() -> None:
         if name in _OPTIONAL_NUMBERS:
             data[f"fo_in_{name}"] = st.session_state.get(f"fo_in_{name}")
         elif name in _OFF_UNLESS_ON:
-            data[f"fo_on_{name}"] = bool(st.session_state.get(f"fo_on_{name}", False))
+            data[f"fo_on_{name}"] = bool(st.session_state.get(f"fo_on_{name}", name == "auto_entry"))
         elif f"fo_{name}" in st.session_state:
             data[f"fo_{name}"] = st.session_state[f"fo_{name}"]
+    data["_buy_default_on"] = True
     if "fo_underlyings" in st.session_state:
         data["fo_underlyings"] = list(st.session_state["fo_underlyings"])
+    if "fo_underlyings_us" in st.session_state:
+        data["fo_underlyings_us"] = list(st.session_state["fo_underlyings_us"])
+    if st.session_state.get("fo_u_us"):
+        data["fo_u_us"] = st.session_state["fo_u_us"]
     path = _settings_path()
     path.parent.mkdir(exist_ok=True)
     text = json.dumps(data)
@@ -456,19 +512,23 @@ def _blank_number(label: str, name: str, lo, hi, step, disabled: bool = False) -
 
 
 def _setting_widgets(ctx, trader: AutoTrader) -> None:
-    _load_settings()
+    _load_settings(ctx)
     algo = _algo_cfg(ctx)
-    lot = _cfg_for(ctx, "NIFTY 50").risk.lot_size
+    us = ctx.market_key == "US"
+    lot = _cfg_for(ctx, _choice_labels(ctx)[0] if us else "NIFTY 50").risk.lot_size
     stop_at = 100 * (1 - algo.sl_pct / 100)
     goal = 100 * (1 + algo.target_pct / 100)
     md(f'<div class="fo-sum">{_md_inline(_summary(algo))}</div>')
     st.caption("The box above is exactly what will happen. Each switch below changes it. Start and Stop stay on the left, under Algorithm.")
 
     st.markdown("##### Algo trades")
-    names = _choice_labels()
-    st.multiselect("Buy and sell these", names, key="fo_underlyings",
+    names = _choice_labels(ctx)
+    pick = "fo_underlyings_us" if us else "fo_underlyings"
+    if pick not in st.session_state or not [x for x in st.session_state.get(pick) or [] if x in names]:
+        st.session_state[pick] = [names[0]] if names else []
+    st.multiselect("Buy and sell these", names, key=pick,
                    help="The algo only trades the names you tick. One name means only that name. Several names means each one, on its own signal, the same way as Nifty.")
-    picked = st.session_state.get("fo_underlyings") or []
+    picked = st.session_state.get("fo_underlyings_us" if us else "fo_underlyings") or []
     st.caption("Chart and option chain stay on the symbol in the dropdown. This list is what the algo buys and sells."
                + (f" {len(picked)} selected." if picked else " Pick at least one."))
 
@@ -486,7 +546,8 @@ def _setting_widgets(ctx, trader: AutoTrader) -> None:
     fixed = st.session_state.get("fo_sizing", _D.sizing) == "fixed"
     st.caption("Same number uses the lots box below. Risk uses the % you set in Settings → Risk, and still cannot go above the cap.")
     _blank_number("Lots on each buy", "lots", 1, HARD_MAX_LOTS, 1, disabled=not fixed)
-    st.caption(f"Starts at 2 lots. 1 lot of NIFTY is {lot} units." if fixed else "Risk mode uses Settings → Risk instead of this box.")
+    st.caption((f"Starts at 2 contracts. 1 contract is {lot} shares." if us else f"Starts at 2 lots. 1 lot of NIFTY is {lot} units.") if fixed
+               else "Risk mode uses Settings → Risk instead of this box.")
     _blank_number("Never buy more than this many lots", "max_lots", 1, HARD_MAX_LOTS, 1)
     st.caption("Blank means no extra cap. Enter a number to limit one order.")
     _blank_number("Trades open at the same time", "max_open_positions", 1, 30, 1)
@@ -533,6 +594,9 @@ def _status_card(trader: AutoTrader) -> None:
         if halted:
             cls, head = "halt", "HALTED"
             sub = s["day"]["halt_reason"] or "Stopped for safety"
+        elif running and not s["cfg"].auto_entry:
+            cls, head = "run", "RUNNING"
+            sub = "Running, but Buy as soon as a tag appears is off, so a BUY on the chart is not bought."
         elif running:
             cls, head = "run", "RUNNING"
             sub = "Watching the market and trading by your rules." + (" Orders are REAL." if live else " Orders are simulated (paper).")
@@ -600,11 +664,16 @@ def _enable_live() -> None:
 def _controls(ctx, trader: AutoTrader, client) -> None:
     _status_card(trader)
 
-    mode = st.radio("Orders", [_PAPER_CHOICE, _LIVE_CHOICE], horizontal=True, key="fo_exec_mode",
-                    on_change=_on_exec_mode, disabled=trader.running,
-                    help="Stop the algo to change this. Paper uses live option prices but never sends a real order.")
+    if ctx.market_key == "US":
+        st.caption("Paper only. BUY buys a call and SELL buys a put, the same as India. Yahoo prices are about 15 minutes delayed. Nothing is sent to a broker.")
+        mode = _PAPER_CHOICE
+    else:
+        mode = st.radio("Orders", [_PAPER_CHOICE, _LIVE_CHOICE], horizontal=True, key="fo_exec_mode",
+                        on_change=_on_exec_mode, disabled=trader.running,
+                        help="Stop the algo to change this. Paper uses live option prices but never sends a real order.")
     with st.container(key="fo_mode_note"):
-        _mode_note(trader, mode)
+        if ctx.market_key != "US":
+            _mode_note(trader, mode)
     with st.container(key="fo_actions"):
         _action_buttons(ctx, trader)
 
@@ -714,10 +783,18 @@ def _top_strip(trader: AutoTrader, data_broker: GrowwBroker) -> None:
             ss["fo_funds"] = hit
         c = st.columns(5, gap="small")
         kpi(c[0], "Orders", "LIVE" if s["mode"] == "LIVE" else "Paper", "real money" if s["mode"] == "LIVE" else "simulated", "down" if s["mode"] == "LIVE" else "flat")
-        kpi(c[1], "Algo", state, "trading by your rules" if s["running"] else "watching only", "down" if d["halted"] else "up" if s["running"] else "flat")
+        algo_note = "buy switch is off" if s["running"] and not s["cfg"].auto_entry else ("trading by your rules" if s["running"] else "watching only")
+        kpi(c[1], "Algo", state, algo_note, "down" if d["halted"] else "up" if s["running"] else "flat")
         kpi(c[2], "Today's P&L", _inr(pnl, True), "realised + open", _tone(pnl))
         kpi(c[3], "Trades today", f"{d['trades']}", f"{sum(p['status'] == 'OPEN' for p in s['positions'])} open now")
-        kpi(c[4], "Groww funds", f"₹{hit[1]:,.0f}" if hit[1] is not None else "-", "available for F&O" if hit[1] is not None else "could not load")
+        if data_broker.name == "Yahoo":
+            try:
+                cash = trader.broker.funds().available
+            except Exception:
+                cash = None
+            kpi(c[4], "Paper cash", f"${cash:,.0f}" if cash is not None else "-", "simulated")
+        else:
+            kpi(c[4], "Groww funds", f"₹{hit[1]:,.0f}" if hit[1] is not None else "-", "available for F&O" if hit[1] is not None else "could not load")
     body()
 
 
@@ -776,22 +853,25 @@ def _pos_card_html(row: dict, closed: bool = False) -> str:
     if not closed and (row.get("sl") or row.get("target")):
         parts = []
         if row.get("sl"):
-            parts.append(f"SL <b>₹{row['sl']:,.2f}</b>")
+            parts.append(f"SL <b>{_ccy()}{row['sl']:,.2f}</b>")
         if row.get("target"):
-            parts.append(f"TGT <b>₹{row['target']:,.2f}</b>")
+            parts.append(f"TGT <b>{_ccy()}{row['target']:,.2f}</b>")
         sl = f'<div class="sl">{" · ".join(parts)}</div>'
     why = f'<div class="sl">{esc(row["why"])}</div>' if closed and row.get("why") else ""
     return (
         f'<div class="gp-card"><div class="top"><div class="sym">{esc(row["symbol"])}</div></div>'
         f'<div class="meta">{" · ".join(bits)}</div>'
-        f'<div class="px"><div class="avg">Avg <b>₹{row["entry"]:,.2f}</b><br>{right_label} <b>₹{row["ltp"]:,.2f}</b></div>'
+        f'<div class="px"><div class="avg">Avg <b>{_ccy()}{row["entry"]:,.2f}</b><br>{right_label} <b>{_ccy()}{row["ltp"]:,.2f}</b></div>'
         f'<div class="pnl {tone}">{esc(_inr(row["pnl"], True))}<small>{esc(pct_txt)}</small></div></div>'
         f'{sl}{why}</div>'
     )
 
 
 def _positions_tab(trader: AutoTrader, data_broker: GrowwBroker) -> None:
-    source = st.radio("Show", ["Algo & paper", "My Groww account"], horizontal=True, key="fo_src", label_visibility="collapsed")
+    if data_broker.name == "Yahoo":
+        source = "Algo & paper"
+    else:
+        source = st.radio("Show", ["Algo & paper", "My Groww account"], horizontal=True, key="fo_src", label_visibility="collapsed")
     status = "OPEN"
     if source == "Algo & paper":
         status = st.radio("Status", ["Open", "Closed"], horizontal=True, key="fo_pos_status", label_visibility="collapsed")
@@ -841,7 +921,13 @@ def _order_status_view(status: str) -> tuple[str, str]:
 
 
 def _opt_parts(symbol: str) -> tuple[str, float | None, str]:
-    """Parse 'NIFTY26DEC26500CE' / 'NIFTY25N1823400CE' → (NIFTY, 26500, CE)."""
+    """Parse 'NIFTY26DEC26500CE' or 'SPY|2026-12-19|C|590.0000'."""
+    parts = (symbol or "").split("|")
+    if len(parts) == 4:
+        try:
+            return parts[0], float(parts[3]), "CALL" if parts[2] == "C" else "PUT"
+        except ValueError:
+            pass
     m = re.search(r"^([A-Z]+).*?(\d+)(CE|PE)$", (symbol or "").upper())
     if not m:
         return symbol or "", None, ""
@@ -890,11 +976,12 @@ def _order_card_html(o) -> str:
     time_s = (o.created or "")[-8:]
     qty = f"{int(o.filled)}/{int(o.qty)}" if o.filled and o.filled != o.qty else f"{int(o.qty)}"
     otype = str(o.order_type or "LIMIT").upper()
-    type_line = otype + (f" · ₹{float(o.price):,.2f}" if otype == "LIMIT" and o.price and not o.avg_price else "")
+    ccy = _ccy()
+    type_line = otype + (f" · {ccy}{float(o.price):,.2f}" if otype == "LIMIT" and o.price and not o.avg_price else "")
     if o.avg_price:
-        px_txt = f'Avg <b>₹{float(o.avg_price):,.2f}</b>'
+        px_txt = f'Avg <b>{ccy}{float(o.avg_price):,.2f}</b>'
     elif o.price:
-        px_txt = f'Price <b>₹{float(o.price):,.2f}</b>'
+        px_txt = f'Price <b>{ccy}{float(o.price):,.2f}</b>'
     else:
         px_txt = esc(otype)
     _, strike, kind = _opt_parts(o.symbol)
@@ -916,7 +1003,10 @@ def _order_card_html(o) -> str:
 
 
 def _orders_tab(trader: AutoTrader, data_broker: GrowwBroker) -> None:
-    source = st.radio("Show", ["Algo & paper", "My Groww account"], horizontal=True, key="fo_src_o", label_visibility="collapsed")
+    if data_broker.name == "Yahoo":
+        source = "Algo & paper"
+    else:
+        source = st.radio("Show", ["Algo & paper", "My Groww account"], horizontal=True, key="fo_src_o", label_visibility="collapsed")
     try:
         broker = (trader.paper if source == "Algo & paper" else data_broker)
         orders = broker.orders() if broker else []
@@ -957,21 +1047,24 @@ def _orders_tab(trader: AutoTrader, data_broker: GrowwBroker) -> None:
 
 
 def _funds_tab(trader: AutoTrader, data_broker: GrowwBroker, client) -> None:
-    try:
-        f = data_broker.funds()
-        c = st.columns(2)
-        kpi(c[0], "Groww · available for F&O", f"₹{f.available:,.0f}", "option-buying balance")
-        kpi(c[1], "Groww · margin used", f"₹{f.used:,.0f}", "")
-    except Exception as exc:
-        st.error(f"Could not load Groww funds: {exc}")
+    if data_broker.name != "Yahoo":
+        try:
+            f = data_broker.funds()
+            c = st.columns(2)
+            kpi(c[0], "Groww · available for F&O", f"₹{f.available:,.0f}", "option-buying balance")
+            kpi(c[1], "Groww · margin used", f"₹{f.used:,.0f}", "")
+        except Exception as exc:
+            st.error(f"Could not load Groww funds: {exc}")
     if trader.paper:
         pf = trader.paper.funds()
         c = st.columns(2)
-        kpi(c[0], "Paper · cash", f"₹{pf.available:,.0f}", "simulated")
+        kpi(c[0], "Paper · cash", f"{_ccy()}{pf.available:,.0f}", "simulated")
         kpi(c[1], "Paper · realised", _inr(trader.paper.realized, True), "net of charges", _tone(trader.paper.realized))
         if st.button("Reset paper account", key="fo_reset_paper"):
             trader.paper.restore({"cash": trader.paper.start_cash, "start_cash": trader.paper.start_cash, "realized": 0.0, "pos": {}, "orders": []})
             st.rerun()
+    if data_broker.name == "Yahoo":
+        return
     with st.expander("Test account access (read-only)"):
         if st.button("Run read-only test", key="fo_test"):
             for name, fn in (("Margin", lambda: client.get_available_margin_details(timeout=10)),
@@ -1099,7 +1192,7 @@ def _show_chain(df: pd.DataFrame, spot: float, atm: float, pcr: float | None, na
             "ce_oi": _oi_cell(row["ce_oi"], row["ce_max"], "ce", row["call_itm"]),
             "pe_oi": _oi_cell(row["pe_oi"], row["pe_max"], "pe", row["put_itm"]),
         })
-    url = get_board().watch(client, cfg.data.groww_exchange, cfg.data.groww_trading_symbol, syms) if client is not None else ""
+    url = live_quotes().watch(client, cfg.data.groww_exchange, cfg.data.groww_trading_symbol, syms) if client is not None else ""
     data = {"sig": f"{name}|{[r.get('k') for r in rows]}", "rows": rows, "spot": float(spot), "pcr": None if pcr is None else float(pcr),
             "name": name, "selected": selected or "", "url": url, "index": cfg.data.groww_trading_symbol}
     return _chain_component()(data=data, on_pick_change=lambda: None, key="fo_chain_live")
@@ -1151,13 +1244,13 @@ def _ticket(label: str, cfg, trader: AutoTrader, snap, strike: float, kind: str)
         word = "CALL" if kind == "CE" else "PUT"
         where = {"ATM": "At the money", "ITM": "In the money", "OTM": "Out of the money"}.get(moneyness(strike, snap.atm, kind), "")
         md(f'<div class="gc-pick {"up" if kind == "CE" else "dn"}"><b>{esc(label)} {strike:g} {word}</b>'
-           f'<span>{esc(where)} · <span data-live-sym="{esc(symbol)}">₹{ltp:,.2f}</span> · 1 lot = {lot}</span></div>')
+           f'<span>{esc(where)} · <span data-live-sym="{esc(symbol)}">{_ccy()}{ltp:,.2f}</span> · 1 lot = {lot}</span></div>')
         c = st.columns(3)
         lots = c[0].number_input("Lots", 1, HARD_MAX_LOTS, 1, 1, key="fo_t_lots")
         otype = c[1].radio("Type", ["LIMIT", "MARKET"], horizontal=True, key="fo_t_type")
         price = c[2].number_input("Price", 0.05, 100000.0, max(ltp, 0.05), 0.05, key=f"fo_t_price_{symbol}", disabled=otype == "MARKET")
         manage = st.checkbox("Let the algo manage stop-loss / target / trailing for this trade", False, key="fo_t_manage")
-        st.caption(f"Approx. cost ₹{(price if otype == 'LIMIT' else ltp) * lot * lots:,.0f}")
+        st.caption(f"Approx. cost {_ccy()}{(price if otype == 'LIMIT' else ltp) * lot * lots:,.0f}")
         confirmed = True
         if trader.mode == "LIVE":
             confirmed = st.checkbox("I confirm this is a REAL order", False, key="fo_t_confirm")
@@ -1233,54 +1326,69 @@ def _right_panel(ctx, label: str, cfg, client, trader: AutoTrader, data_broker: 
 # ============================================================================= page
 def render(ctx) -> None:
     md(_CSS)
-    client = st.session_state.get("groww")
-    if ctx.market_key != "IN":
-        st.info("F&O Trading is built for the Indian market (NIFTY options on Groww). Switch the market in the sidebar to India.")
+    us = ctx.market_key == "US"
+    st.session_state["fo_ccy"] = "$" if us else "₹"
+    client = None if us else st.session_state.get("groww")
+    if not us and ctx.market_key != "IN":
+        st.info("F&O Trading is built for India (Groww) and the US (paper). Switch the market in the sidebar.")
         return
-    if client is None:
+    if not us and client is None:
         st.info("Connect your Groww account from the sidebar (🔐 Connect Groww) to see your F&O account, option chain and run the algo. "
                 "Paper mode also needs the connection, because it uses live option prices.")
         return
 
-    trader = get_trader()
-    _sync_exec_mode(trader)
-    _load_settings()
+    trader = get_us_trader() if us else get_trader()
+    if us:
+        if trader.mode != "PAPER":
+            trader.set_paper()
+    else:
+        _sync_exec_mode(trader)
+    _load_settings(ctx)
     # A session halted by the old daily loss / trade cap should trade again. Error halts stay put.
     if trader.day.halted and any(s in (trader.day.halt_reason or "") for s in ("Daily loss", "Max trades", "₹5,000")):
         trader.resume()
-    names = _choice_labels()
-    if "fo_u" not in st.session_state or st.session_state["fo_u"] not in names:
-        st.session_state["fo_u"] = "NIFTY 50" if "NIFTY 50" in names else names[0]
-    label = st.session_state["fo_u"]
+    names = _choice_labels(ctx)
+    pick_key = "fo_u_us" if us else "fo_u"
+    if pick_key not in st.session_state or st.session_state[pick_key] not in names:
+        st.session_state[pick_key] = names[0]
+    label = st.session_state[pick_key]
     algo = _algo_cfg(ctx)
     needed = list(dict.fromkeys([label, *algo.underlyings]))
     app_cfgs = {u: _cfg_for(ctx, u) for u in needed}
-    feed_key = (client_token(client), algo.interval, algo.pref, tuple(sorted((k, v.risk.lot_size, v.signal.moderate_threshold) for k, v in app_cfgs.items())))
+    feed_key = (ctx.market_key, client_token(client), algo.interval, algo.pref, tuple(sorted((k, v.risk.lot_size, v.signal.moderate_threshold) for k, v in app_cfgs.items())))
+    feed_slot = "fo_feeds_us" if us else "fo_feeds"
     if st.session_state.get("fo_feed_key") != feed_key:
         st.session_state["fo_feed_key"] = feed_key
-        st.session_state["fo_feeds"] = (make_analysis_fn(client, app_cfgs, algo, bias_fn=oci_view.get_service().option_bias), make_chain_fn(client, app_cfgs))
-    data_broker = GrowwBroker(client)
+        bias = None if us else oci_view.get_service().option_bias
+        st.session_state[feed_slot] = (make_analysis_fn(client, app_cfgs, algo, bias_fn=bias), make_chain_fn(client, app_cfgs))
+    data_broker = ChainQuoteBroker(app_cfgs) if us else GrowwBroker(client)
     trader.chain_gate = _chain_gate
-    trader.configure(algo, app_cfgs, *st.session_state["fo_feeds"], data_broker)
+    trader.configure(algo, app_cfgs, *st.session_state[feed_slot], data_broker)
+    if us and trader.paper is not None:
+        trader.paper.slippage = app_cfgs[label].costs.slippage_points
 
     _top_strip(trader, data_broker)
     with st.container(key="fo_head"):
         pick, px = st.columns([1.1, 3], gap="small", vertical_alignment="center")
         with pick:
-            label = st.selectbox("F&O", names, key="fo_u", label_visibility="collapsed")
+            label = st.selectbox("F&O", names, key=pick_key, label_visibility="collapsed")
         with px:
             price_slot = st.empty()
     with st.container(key="fo_board"):
         left, right = st.columns([1.55, 1], gap="small", vertical_alignment="top")
         with left:
             _chart_block(ctx, label, app_cfgs[label], client, trader, price_slot)
-            t_algo, t_log, t_oci = st.tabs(["⚙️ Algorithm", "📋 Activity & P&L", "🧠 Chain intelligence"])
+            if us:
+                t_algo, t_log = st.tabs(["⚙️ Algorithm", "📋 Activity & P&L"])
+            else:
+                t_algo, t_log, t_oci = st.tabs(["⚙️ Algorithm", "📋 Activity & P&L", "🧠 Chain intelligence"])
         with t_algo:
             _controls(ctx, trader, client)
         with t_log:
             _activity(trader)
-        with t_oci:
-            oci_view.render(ctx, auto_refresh=False)
+        if not us:
+            with t_oci:
+                oci_view.render(ctx, auto_refresh=False)
     with right:
         _right_panel(ctx, label, app_cfgs[label], client, trader, data_broker)
     st.caption("Educational tool, not investment advice. Options can lose their entire premium. Backtests of this signal engine have been modest "

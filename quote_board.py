@@ -27,6 +27,7 @@ class QuoteBoard:
         self.exchange = "NSE"
         self.index = ""
         self.options: list[str] = []
+        self._live = ""
         self.touched = 0.0
         self.port = 0
         self._started = False
@@ -51,6 +52,14 @@ class QuoteBoard:
     def _idle(self) -> bool:
         with self._lock:
             return time.time() - self.touched > 90
+
+    def follow(self, symbol: str) -> str:
+        """Serve the latest Yahoo tick for `symbol` on the same local quote URL the chart already polls."""
+        with self._lock:
+            self._live = symbol
+            self.touched = time.time()
+        self._ensure()
+        return self.url()
 
     def url(self) -> str:
         return f"http://127.0.0.1:{self.port}/quotes" if self.port else ""
@@ -103,10 +112,24 @@ class QuoteBoard:
 
     def _pull(self) -> None:
         with self._lock:
-            client, exchange, index, options = self.client, self.exchange, self.index, list(self.options)
-        if client is None:
-            return
+            client, exchange, index, options, live = self.client, self.exchange, self.index, list(self.options), self._live
         got: dict[str, float] = {}
+        if live:
+            try:
+                from live_stream import get_hub
+                hub = get_hub()
+                hub.watch_yahoo(live)
+                tick = hub.last(live)
+                prev = self.snapshot().get(live)
+                if tick and tick.price > 0 and (prev is None or abs(tick.price - prev) / prev <= 0.004):
+                    got[live] = float(tick.price)
+            except Exception:
+                pass
+        if client is None:
+            if got:
+                with self._lock:
+                    self._px.update(got)
+            return
         if index:
             try:
                 q = client.get_quote(exchange=getattr(client, f"EXCHANGE_{exchange}"), segment=client.SEGMENT_CASH,

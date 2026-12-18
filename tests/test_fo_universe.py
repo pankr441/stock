@@ -5,7 +5,7 @@ import pandas as pd
 
 from fo_broker import GrowwBroker
 from fo_contracts import equity_from, names_from
-from fo_view import _fo_underlyings
+from fo_view import _choice_labels, _fo_underlyings, _opt_parts, _order_title
 
 
 class UniverseTests(unittest.TestCase):
@@ -37,6 +37,13 @@ class UniverseTests(unittest.TestCase):
         self.assertEqual(by["RELIANCE"].groww_trading_symbol, "RELIANCE")
         self.assertEqual(by["RELIANCE"].lot_size, 500)
         self.assertEqual(by["SENSEX"].groww_exchange, "BSE")
+
+    def test_us_names_and_contract_symbol(self):
+        class Ctx:
+            market_key = "US"
+        self.assertIn("SPY - S&P 500 ETF", _choice_labels(Ctx()))
+        self.assertEqual(_opt_parts("SPY|2026-12-19|C|590.0000"), ("SPY", 590.0, "CALL"))
+        self.assertEqual(_order_title("SPY|2026-12-19|P|590.0000"), "SPY 590 PUT")
 
     def test_equity_names_are_nse_shares_only(self):
         df = pd.DataFrame({

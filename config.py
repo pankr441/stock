@@ -154,7 +154,7 @@ class CostConfig:
 @dataclass(frozen=True)
 class OptionsConfig:
     strikes_each_side: int = 6        # strikes around ATM enriched with per-contract quotes
-    target_delta: float = 0.55
+    target_delta: float = 0.50       # at-the-money buy; a strong setup buys in-the-money instead (0.60 to 1.00)
     min_oi: int = 10_000
     min_volume: int = 1_000
     min_premium: float = 20.0

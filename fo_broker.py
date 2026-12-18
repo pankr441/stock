@@ -9,6 +9,7 @@ import itertools
 import threading
 import time
 from dataclasses import asdict, dataclass
+from datetime import date
 
 from config import CostConfig
 from risk_management import leg_charges
@@ -283,3 +284,55 @@ class PaperBroker:
             self._pos = {k: list(v) for k, v in s["pos"].items()}
             self._orders = {o["order_id"]: BrokerOrder(**o) for o in s["orders"]}
             self._seq = itertools.count(int(s.get("seq", 1)))
+
+
+class ChainQuoteBroker:
+    """Paper prices for a Yahoo option: UNDERLYING|YYYY-MM-DD|C|strike. No real orders."""
+
+    name, is_live = "Yahoo", False
+
+    def __init__(self, app_cfgs: dict):
+        self.app_cfgs = app_cfgs
+        self._cache: dict = {}
+
+    def ltp(self, symbols: list[str]) -> dict[str, float]:
+        out = {}
+        for raw in symbols:
+            parts = str(raw).split("|")
+            if len(parts) != 4:
+                continue
+            underlying, exp, right, strike = parts
+            try:
+                snap = self._chain(underlying, date.fromisoformat(exp))
+                k = float(strike)
+                idx = snap.df.index.to_numpy(float)
+                i = int(abs(idx - k).argmin())
+                if abs(float(idx[i]) - k) > 0.02:
+                    continue
+                col = "ce_ltp" if right == "C" else "pe_ltp"
+                px = float(snap.df.iloc[i][col])
+            except Exception:
+                continue
+            if px == px and px > 0:
+                out[raw] = px
+        return out
+
+    def _chain(self, underlying: str, expiry: date):
+        key = (underlying, expiry)
+        hit = self._cache.get(key)
+        if hit and time.monotonic() - hit[0] < 20:
+            return hit[1]
+        cfg = next(c for c in self.app_cfgs.values() if c.data.options_symbol == underlying)
+        from options_chain import fetch_chain
+        snap = fetch_chain(None, cfg, expiry)
+        self._cache[key] = (time.monotonic(), snap)
+        return snap
+
+    def funds(self):
+        raise RuntimeError("No US broker account")
+
+    def positions(self):
+        return []
+
+    def orders(self):
+        return []
